@@ -7,6 +7,7 @@ import * as store from "./store.js";
 import { monthRows, savingsRate, linePoints } from "./dashboard.js";
 import { plannerOccurrences, upcoming as plannerUpcoming, reminders as plannerReminders, status as occStatus,
   summarize as plannerSummary, daysBetween, REPEAT_LABELS } from "./planner.js";
+import { forecast as cashflowForecast, DEFAULT_HORIZON, DEFAULT_THRESHOLD } from "./cashflow.js";
 import { wealthSummary, simulate, baseline, monthAfter, monthlyNeeded, AVALANCHE, SNOWBALL } from "./wealth.js";
 import {
   formatPln, monthLabel, monthShortLabel, shiftMonth, currentMonth, monthStart, monthEnd,
@@ -14,7 +15,7 @@ import {
   formatNumber,
 } from "./format.js";
 
-export const APP_VERSION = "1.6.0";
+export const APP_VERSION = "1.7.0";
 
 const state = {
   SQL: null,
@@ -28,6 +29,11 @@ const state = {
   meta: { dirty: false, savedToFileAt: null, openedFile: null },
   plan: { strategy: AVALANCHE, extra: 0 },
   plannerDay: null,     // wybrany dzień w kalendarzu płatności
+  cashflow: {           // próg i horyzont zapamiętane w telefonie, saldo wpisane ręcznie – do zamknięcia
+    start: null,
+    horizon: Number(localStorage.getItem("cashflow.horizon")) || DEFAULT_HORIZON,
+    threshold: localStorage.getItem("cashflow.threshold") !== null ? Number(localStorage.getItem("cashflow.threshold")) : DEFAULT_THRESHOLD,
+  },
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -111,8 +117,8 @@ function guarded(fn) {
 }
 
 // ---------------------------------------------------------------- render
-const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty", planner: "Kalendarz płatności" };
-const MODULE_VIEWS = ["accounts", "planner"]; // otwierane z Więcej → Moduły
+const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty", planner: "Kalendarz płatności", cashflow: "Cashflow" };
+const MODULE_VIEWS = ["accounts", "planner", "cashflow"]; // otwierane z Więcej → Moduły
 
 function render() {
   const withMonth = ["summary", "transactions", "budgets", "planner"].includes(state.view);
@@ -124,7 +130,7 @@ function render() {
     b.classList.toggle("active", b.dataset.view === (MODULE_VIEWS.includes(state.view) ? "more" : state.view));
   });
   const view = { summary: renderSummary, transactions: renderTransactions, import: renderImport,
-    budgets: renderBudgets, more: renderMore, accounts: renderAccounts, planner: renderPlanner }[state.view];
+    budgets: renderBudgets, more: renderMore, accounts: renderAccounts, planner: renderPlanner, cashflow: renderCashflow }[state.view];
   $("#view").innerHTML = view();
   bindView();
   updateBadge();
@@ -404,6 +410,77 @@ const setPaid = guarded(async (id, due, paid) => {
   render();
   if (paid) toast("Oznaczono jako zapłacone.", "good");
 });
+
+// --------------------------------------------------------------- cashflow
+const MONTHS_GENITIVE = ["stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca", "lipca",
+  "sierpnia", "września", "października", "listopada", "grudnia"];
+const dayLabel = (iso) => `${Number(iso.slice(8, 10))} ${MONTHS_GENITIVE[Number(iso.slice(5, 7)) - 1]}`;
+
+function cashflowChart(f) {
+  const W = 320, H = 150, P = 4;
+  const values = [...f.points.map((p) => p.balance), f.threshold];
+  const min = Math.min(...values), max = Math.max(...values);
+  const span = max - min || 1;
+  const first = Date.parse(`${f.months[0].month}-01T00:00:00Z`);
+  const last = Date.parse(`${f.points[f.points.length - 1].date}T00:00:00Z`) + 86400000;
+  const x = (iso) => ((Date.parse(`${iso}T00:00:00Z`) - first) / (last - first)) * W;
+  const y = (v) => P + (1 - (v - min) / span) * (H - 2 * P);
+  const line = f.points.map((p) => `${x(p.date).toFixed(1)},${y(p.balance).toFixed(1)}`).join(" ");
+  const ticks = f.months.slice(1).map((m) => {
+    const px = x(`${m.month}-01`).toFixed(1);
+    return `<line x1="${px}" x2="${px}" y1="0" y2="${H}" class="grid"/><text x="${px}" y="${H + 13}">${monthShortLabel(m.month)}</text>`;
+  }).join("");
+  const zero = min < 0 && max > 0 ? `<line x1="0" x2="${W}" y1="${y(0).toFixed(1)}" y2="${y(0).toFixed(1)}" class="zero"/>` : "";
+  return `<svg class="cf-chart" viewBox="0 0 ${W} ${H + 18}" role="img" aria-label="Prognoza salda">
+    ${ticks}${zero}
+    <line x1="0" x2="${W}" y1="${y(f.threshold).toFixed(1)}" y2="${y(f.threshold).toFixed(1)}" class="limit"/>
+    <polyline points="${line}"/></svg>
+    <div class="legend"><span class="inc"></span>saldo <span class="limit-key"></span>próg</div>
+    <div class="sub center">od ${formatPln(min)} do ${formatPln(max)}</div>`;
+}
+
+function renderCashflow() {
+  const cf = state.cashflow;
+  const today = todayISO();
+  const f = cashflowForecast(state.repo, today, { horizon: cf.horizon, threshold: cf.threshold, startBalance: cf.start });
+  const a = f.assumptions;
+  const net = a.avgIncome - a.avgFixed - a.variable;
+  const lastMonth = f.months[f.months.length - 1].month;
+  const banner = f.firstBelow
+    ? `<div class="banner static bad-banner">⚠ Saldo spadnie poniżej ${formatPln(f.threshold)} <b>${dayLabel(f.firstBelow.date)}</b> (${formatPln(f.firstBelow.balance)}). Najniżej ${dayLabel(f.low.date)}: <b>${formatPln(f.low.balance)}</b>.</div>`
+    : `<div class="banner static ok-banner">✓ Saldo nie spada poniżej ${formatPln(f.threshold)}. Najniżej ${dayLabel(f.low.date)}: <b>${formatPln(f.low.balance)}</b>.</div>`;
+  const rows = f.months.map((m) => `<tr><th scope="row">${monthShortLabel(m.month)}</th>
+    <td class="pos">${formatPln(m.income)}</td><td>${formatPln(m.fixed + m.variable)}</td>
+    <td class="${m.low < f.threshold ? "neg" : ""}">${formatPln(m.endBalance)}<br><small class="muted">min ${formatPln(m.low)}</small></td></tr>`).join("");
+  const history = a.history.map((m) => `${monthShortLabel(m)} ${m.slice(0, 4)}`).join(", ");
+  return `
+    ${banner}
+    <div class="stats two">
+      <div class="stat"><small>Saldo dziś</small><b>${formatPln(a.startBalance)}</b><small>${cf.start !== null ? "wpisane ręcznie" : a.accounts ? `suma kont bieżących (${a.accounts})` : "brak kont – wpisz saldo"}</small></div>
+      <div class="stat"><small>Najniższe saldo</small><b class="${f.low.balance < f.threshold ? "neg" : "pos"}">${formatPln(f.low.balance)}</b><small>${dayLabel(f.low.date)}</small></div>
+      <div class="stat"><small>Na koniec prognozy</small><b class="${f.end < 0 ? "neg" : ""}">${formatPln(f.end)}</b><small>${h(monthLabel(lastMonth).toLowerCase())}</small></div>
+      <div class="stat"><small>Średnio miesięcznie</small><b class="${net >= 0 ? "pos" : "neg"}">${formatPln(net, true)}</b><small>wpływy minus wydatki</small></div>
+    </div>
+    <div class="card">${cashflowChart(f)}</div>
+    <div class="card">
+      <label class="field">Saldo na dziś (zł)<input id="cf-start" inputmode="decimal" value="${inputAmount(a.startBalance)}" placeholder="0,00"></label>
+      ${cf.start !== null ? `<button class="btn" data-action="cf-accounts">Weź sumę kont</button>` : ""}
+      <label class="field">Próg ostrzeżenia (zł)<input id="cf-threshold" inputmode="decimal" value="${inputAmount(f.threshold)}" placeholder="0,00"></label>
+      <label class="field">Prognoza na<select id="cf-horizon">${[3, 6, 12].map((n) =>
+        `<option value="${n}" ${n === cf.horizon ? "selected" : ""}>${n} ${n === 3 ? "miesiące" : "miesięcy"}</option>`).join("")}</select></label>
+    </div>
+    <h2>Miesiąc po miesiącu</h2>
+    <div class="card table-wrap"><table class="months">
+      <thead><tr><th scope="col">Miesiąc</th><th scope="col">Wpływy</th><th scope="col">Wydatki</th><th scope="col">Na koniec</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>
+    <h2>Na czym opiera się prognoza</h2>
+    <div class="card sub">
+      <b>Wpływy:</b> ${formatPln(a.avgIncome)} miesięcznie około ${a.payday}. dnia (średnia z: ${h(history)}).<br>
+      <b>Stałe płatności:</b> terminy z Kalendarza płatności, średnio ${formatPln(a.avgFixed)} miesięcznie; zaległe liczone od razu.<br>
+      <b>Wydatki zmienne:</b> ${formatPln(a.variable)} miesięcznie, równo każdego dnia (średnie wydatki bez płatności z kalendarza).<br>
+      Stan kont aktualizuj w Konta i kredyty. Program na komputerze uwzględnia też wykryte stałe opłaty, więc jego prognoza może się trochę różnić.
+    </div>`;
+}
 
 // ------------------------------------------------------- konta i kredyty
 const MONTHS_LOCATIVE = ["styczniu", "lutym", "marcu", "kwietniu", "maju", "czerwcu", "lipcu",
@@ -863,6 +940,8 @@ function renderMore() {
         <div class="sub">Wartość netto, plan spłaty długów, cele oszczędnościowe</div></button>
       <button class="cat-row" data-action="go" data-view="planner"><div class="cat-line"><span><b>Kalendarz płatności</b></span><span class="cat-link">›</span></div>
         <div class="sub">Raty i rachunki w kalendarzu, przypomnienia o terminach</div></button>
+      <button class="cat-row" data-action="go" data-view="cashflow"><div class="cat-line"><span><b>Cashflow</b></span><span class="cat-link">›</span></div>
+        <div class="sub">Prognoza salda kont na kolejne miesiące, ostrzeżenie przed debetem</div></button>
     </div>
     <h2>Synchronizacja z komputerem</h2>
     <div class="card">
@@ -1027,6 +1106,29 @@ window.addEventListener("popstate", () => { if (!$("#sheet").hidden) hideSheet()
 
 // ---------------------------------------------------------------- events
 function bindView() {
+  const cfStart = $("#cf-start");
+  if (cfStart) {
+    cfStart.addEventListener("change", () => {
+      const value = parseUserAmount(cfStart.value);
+      if (value === null) { toast("Niepoprawne saldo.", "bad"); return; }
+      state.cashflow.start = value;
+      render();
+    });
+    const threshold = $("#cf-threshold");
+    threshold.addEventListener("change", () => {
+      const value = parseUserAmount(threshold.value || "0");
+      if (value === null) { toast("Niepoprawny próg.", "bad"); return; }
+      state.cashflow.threshold = value;
+      localStorage.setItem("cashflow.threshold", String(value));
+      render();
+    });
+    const horizon = $("#cf-horizon");
+    horizon.addEventListener("change", () => {
+      state.cashflow.horizon = Number(horizon.value);
+      localStorage.setItem("cashflow.horizon", horizon.value);
+      render();
+    });
+  }
   const strategy = $("#plan-strategy");
   if (strategy) {
     strategy.addEventListener("change", () => { state.plan.strategy = strategy.value; render(); });
@@ -1124,6 +1226,7 @@ function onClick(event) {
     case "del-loan": deleteWealth("loan", id); break;
     case "del-goal": deleteWealth("goal", id); break;
     case "install": install(); break;
+    case "cf-accounts": state.cashflow.start = null; render(); break;
     case "planner-day": state.plannerDay = state.plannerDay === el.dataset.day ? null : el.dataset.day; render(); break;
     case "occ": openOccurrence(id, el.dataset.due); break;
     case "edit-planned": openPlanned(id || null); break;

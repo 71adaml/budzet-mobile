@@ -468,6 +468,15 @@ export class Repository {
        GROUP BY t.category_id ORDER BY total DESC`, [start, end]);
   }
 
+  /** Przychody (bez przelewów własnych) zsumowane po dniach: [{date, total}]. */
+  incomeDays(start, end) {
+    return this.all(
+      `SELECT t.date, SUM(t.amount) AS total
+       FROM entries t LEFT JOIN categories c ON c.id = t.category_id
+       WHERE ${IN_SPAN} AND ${NOT_TRANSFER} AND ${INCOME_ROW}
+       GROUP BY t.date ORDER BY t.date`, [start, end]);
+  }
+
   /** { 'RRRR-MM': liczba operacji z wyciągu } – wszystkie, łącznie z przelewami własnymi. */
   countByMonth(months) {
     if (!months.length) return {};

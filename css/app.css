@@ -255,3 +255,14 @@ table.months tr.current { background: var(--accent-soft); }
 .cal-day.sel .dot { box-shadow: 0 0 0 1px #fff; }
 .legend .dot { margin-left: 6px; }
 .stat small + b + small { margin-top: 1px; }
+
+/* Cashflow (1.7.0) */
+.cf-chart { width: 100%; height: auto; display: block; overflow: visible; }
+.cf-chart polyline { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.cf-chart .limit { stroke: var(--neg); stroke-width: 1.5; stroke-dasharray: 5 4; vector-effect: non-scaling-stroke; }
+.cf-chart .grid { stroke: var(--line); stroke-width: 1; }
+.cf-chart .zero { stroke: var(--muted); stroke-width: 1; }
+.cf-chart text { font-size: 10px; fill: var(--muted); text-anchor: middle; }
+.legend .limit-key { display: inline-block; width: 14px; height: 0; border-radius: 0; border-top: 2px dashed var(--neg); margin-left: 6px; }
+.banner.bad-banner { background: color-mix(in srgb, var(--neg) 14%, var(--card)); }
+.banner.ok-banner { background: var(--accent-soft); }
