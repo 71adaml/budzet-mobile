@@ -116,6 +116,22 @@ CREATE TABLE IF NOT EXISTS goals (
     saved INTEGER NOT NULL DEFAULT 0,
     deadline TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS meters (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'electricity',
+    unit TEXT NOT NULL DEFAULT 'kWh',
+    price_x10000 INTEGER NOT NULL DEFAULT 0,
+    fixed_monthly INTEGER NOT NULL DEFAULT 0,
+    keyword TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS meter_readings (
+    id INTEGER PRIMARY KEY,
+    meter_id INTEGER NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+    date TEXT NOT NULL,
+    value_milli INTEGER NOT NULL,
+    UNIQUE (meter_id, date)
+);
 -- Pozycje do sum: transakcje niepodzielone oraz części transakcji podzielonych.
 CREATE VIEW IF NOT EXISTS entries AS
     SELECT t.id AS tx_id, t.date, t.amount, t.category_id
@@ -741,4 +757,52 @@ export class Repository {
   }
 
   deleteSettlement(id) { this.run("DELETE FROM shared_settlements WHERE id = ?", [id]); }
+
+  // ------------------------------------------------------------------ media
+  listMeters() { return this.all("SELECT * FROM meters ORDER BY id"); }
+
+  saveMeter({ id = null, name, kind = "electricity", unit = "", price_x10000 = 0, fixed_monthly = 0, keyword = "" }) {
+    name = String(name || "").trim();
+    if (!name) throw new UserError("Podaj nazwę licznika.");
+    if (price_x10000 < 0 || fixed_monthly < 0) throw new UserError("Cena i opłaty stałe nie mogą być ujemne.");
+    const values = [name, kind, String(unit || "").trim(), Math.round(price_x10000), Math.round(fixed_monthly), String(keyword || "").trim()];
+    if (id) {
+      this.run("UPDATE meters SET name = ?, kind = ?, unit = ?, price_x10000 = ?, fixed_monthly = ?, keyword = ? WHERE id = ?", [...values, id]);
+      return id;
+    }
+    this.run("INSERT INTO meters(name, kind, unit, price_x10000, fixed_monthly, keyword) VALUES (?, ?, ?, ?, ?, ?)", values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteMeter(id) {
+    this.transaction(() => {
+      this.run("DELETE FROM meter_readings WHERE meter_id = ?", [id]);
+      this.run("DELETE FROM meters WHERE id = ?", [id]);
+    });
+  }
+
+  listReadings(meterId) {
+    return this.all("SELECT * FROM meter_readings WHERE meter_id = ? ORDER BY date", [meterId]);
+  }
+
+  /** Zapisuje odczyt; stan licznika nie może maleć w czasie. */
+  saveReading({ id = null, meter_id, date, value_milli }) {
+    value_milli = Math.round(value_milli);
+    if (!(value_milli >= 0)) throw new UserError("Stan licznika nie może być ujemny.");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) throw new UserError("Podaj datę.");
+    const others = this.listReadings(meter_id).filter((r) => r.id !== id);
+    if (others.some((r) => r.date === date)) throw new UserError("Ten dzień ma już odczyt – popraw istniejący.");
+    const before = others.filter((r) => r.date < date), after = others.filter((r) => r.date > date);
+    const show = (r) => `${r.value_milli / 1000} z ${r.date.slice(8, 10)}.${r.date.slice(5, 7)}.${r.date.slice(0, 4)}`;
+    if (before.length && value_milli < before[before.length - 1].value_milli) throw new UserError(`Stan mniejszy niż w poprzednim odczycie (${show(before[before.length - 1])}).`);
+    if (after.length && value_milli > after[0].value_milli) throw new UserError(`Stan większy niż w następnym odczycie (${show(after[0])}).`);
+    if (id) {
+      this.run("UPDATE meter_readings SET meter_id = ?, date = ?, value_milli = ? WHERE id = ?", [meter_id, date, value_milli, id]);
+      return id;
+    }
+    this.run("INSERT INTO meter_readings(meter_id, date, value_milli) VALUES (?, ?, ?)", [meter_id, date, value_milli]);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteReading(id) { this.run("DELETE FROM meter_readings WHERE id = ?", [id]); }
 }

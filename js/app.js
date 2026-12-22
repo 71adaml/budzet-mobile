@@ -8,15 +8,16 @@ import { monthRows, savingsRate, linePoints } from "./dashboard.js";
 import { plannerOccurrences, upcoming as plannerUpcoming, reminders as plannerReminders, status as occStatus,
   summarize as plannerSummary, daysBetween, REPEAT_LABELS } from "./planner.js";
 import { forecast as cashflowForecast, DEFAULT_HORIZON, DEFAULT_THRESHOLD } from "./cashflow.js";
+import { METER_KINDS, mediaStats } from "./media.js";
 import { summarize as sharedSummary, balanceText, settleUp, fromTransaction, expenseBalance } from "./shared.js";
 import { wealthSummary, simulate, baseline, monthAfter, monthlyNeeded, AVALANCHE, SNOWBALL } from "./wealth.js";
 import {
   formatPln, monthLabel, monthShortLabel, shiftMonth, currentMonth, monthStart, monthEnd,
-  monthOf, daysInMonth, todayISO, displayDate, dayHeader, escapeHtml as h, parseUserAmount,
+  monthOf, daysInMonth, todayISO, MONTHS_SHORT, displayDate, dayHeader, escapeHtml as h, parseUserAmount,
   formatNumber,
 } from "./format.js";
 
-export const APP_VERSION = "1.8.0";
+export const APP_VERSION = "1.9.0";
 
 const state = {
   SQL: null,
@@ -30,6 +31,7 @@ const state = {
   meta: { dirty: false, savedToFileAt: null, openedFile: null },
   plan: { strategy: AVALANCHE, extra: 0 },
   plannerDay: null,     // wybrany dzień w kalendarzu płatności
+  meterId: null,        // wybrany licznik w Mediach
   cashflow: {           // próg i horyzont zapamiętane w telefonie, saldo wpisane ręcznie – do zamknięcia
     start: null,
     horizon: Number(localStorage.getItem("cashflow.horizon")) || DEFAULT_HORIZON,
@@ -118,8 +120,8 @@ function guarded(fn) {
 }
 
 // ---------------------------------------------------------------- render
-const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty", planner: "Kalendarz płatności", cashflow: "Cashflow", shared: "Wspólne wydatki" };
-const MODULE_VIEWS = ["accounts", "planner", "cashflow", "shared"]; // otwierane z Więcej → Moduły
+const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty", planner: "Kalendarz płatności", cashflow: "Cashflow", shared: "Wspólne wydatki", media: "Media" };
+const MODULE_VIEWS = ["accounts", "planner", "cashflow", "shared", "media"]; // otwierane z Więcej → Moduły
 
 function render() {
   const withMonth = ["summary", "transactions", "budgets", "planner", "shared"].includes(state.view);
@@ -131,7 +133,7 @@ function render() {
     b.classList.toggle("active", b.dataset.view === (MODULE_VIEWS.includes(state.view) ? "more" : state.view));
   });
   const view = { summary: renderSummary, transactions: renderTransactions, import: renderImport,
-    budgets: renderBudgets, more: renderMore, accounts: renderAccounts, planner: renderPlanner, cashflow: renderCashflow, shared: renderShared }[state.view];
+    budgets: renderBudgets, more: renderMore, accounts: renderAccounts, planner: renderPlanner, cashflow: renderCashflow, shared: renderShared, media: renderMedia }[state.view];
   $("#view").innerHTML = view();
   bindView();
   updateBadge();
@@ -615,6 +617,121 @@ const markShared = guarded(async (id) => {
   toast("Dodano do Wspólnych wydatków.", "good");
 });
 
+// ------------------------------------------------------------------ media
+const fmtValue = (v, places = 1) => v.toLocaleString("pl-PL", { minimumFractionDigits: places, maximumFractionDigits: places }).replace(/\u00a0/g, " ");
+const parseDecimal = (text, places, label) => {
+  const cleaned = String(text).replace(/\s/g, "").replace(",", ".");
+  if (!new RegExp(`^\\d+(\\.\\d{0,${places}})?$`).test(cleaned)) throw new UserError(`Niepoprawna liczba: ${label}.`);
+  return Math.round(parseFloat(cleaned) * 10 ** places);
+};
+const kindLabel = (kind) => (METER_KINDS[kind] || METER_KINDS.other)[0];
+
+function mediaChart(s) {
+  const top = Math.max(...s.months.map((m) => m.usage || 0)) || 1;
+  const cols = s.months.map((m) => `<div class="col"><div class="bars">
+      <span class="inc" style="height:${((m.usage || 0) / top) * 100}%"></span></div><small>${MONTHS_SHORT[Number(m.month.slice(5)) - 1]}</small></div>`).join("");
+  return `<div class="chart media-chart">${cols}</div>
+    <div class="sub center">${s.months.some((m) => m.usage !== null) ? `najwięcej ${fmtValue(top, 0)} ${h(s.meter.unit)} w miesiącu` : "Zużycie pojawi się, gdy odczyty obejmą cały miesiąc."}</div>`;
+}
+
+function renderMedia() {
+  const all = mediaStats(state.repo, todayISO());
+  if (!all.length) {
+    return `<div class="card empty"><p>Dodaj licznik (prąd, gaz, woda…) i wpisuj odczyty, np. raz w miesiącu.
+      Aplikacja policzy zużycie, koszt i ostrzeże, gdy zużycie rośnie.</p>
+      <button class="btn primary" data-action="edit-meter">+ Licznik</button></div>`;
+  }
+  const s = all.find((x) => x.meter.id === state.meterId) || all[0];
+  state.meterId = s.meter.id;
+  const unit = h(s.meter.unit);
+  const chips = all.map((x) => `<button class="meter-chip ${x === s ? "active" : ""}" data-action="pick-meter" data-id="${x.meter.id}">
+      <small>${h(kindLabel(x.meter.kind))}</small><b>${h(x.meter.name)}</b>
+      <small class="${x.warning ? "warn-text" : ""}">${x.warning ? `▲ +${x.change}%` : x.monthlyCost !== null ? `~${formatPln(x.monthlyCost)}/mies.` : "brak danych"}</small></button>`).join("");
+  const months = s.months.filter((m) => m.usage !== null || m.paid).reverse().map((m) => `<tr><th scope="row">${monthShortLabel(m.month)}</th>
+      <td>${m.usage !== null ? `${fmtValue(m.usage)} ${unit}` : "—"}</td><td>${m.cost !== null ? formatPln(m.cost) : "—"}</td>
+      <td class="muted">${m.paid ? formatPln(m.paid) : "—"}</td></tr>`).join("");
+  const rs = [...s.readings].reverse();
+  const readings = rs.slice(0, 12).map((r, i) => {
+    const prev = rs[i + 1];
+    const used = prev ? (r.value_milli - prev.value_milli) / 1000 : null;
+    return `<button class="tx" data-action="edit-reading" data-id="${r.id}"><div class="tx-main"><div class="desc">${fmtValue(r.value_milli / 1000, 3)} ${unit}</div>
+      <div class="meta"><span class="chip">${displayDate(r.date)}</span></div></div>
+      <div class="right">${used !== null ? `<b>+${fmtValue(used)}</b><small class="muted">${fmtValue(used / Math.max(daysBetween(prev.date, r.date), 1), 2)}/dzień</small>` : ""}</div></button>`;
+  }).join("");
+  const banner = s.warning
+    ? `<div class="banner static bad-banner">▲ Ostatnio zużycie o <b>${s.change}%</b> wyższe niż średnio (${fmtValue(s.recentDaily, 2)} vs ${fmtValue(s.daily, 2)} ${unit}/dzień).</div>` : "";
+  return `
+    <div class="meter-chips">${chips}<button class="meter-chip add" data-action="edit-meter">+ Licznik</button></div>
+    ${banner}
+    <button class="btn primary wide" data-action="edit-reading">+ Odczyt – ${h(s.meter.name)}</button>
+    <div class="stats two">
+      <div class="stat"><small>Ostatni odczyt</small><b>${s.last ? `${fmtValue(s.last.value_milli / 1000)} ${unit}` : "—"}</b><small>${s.last ? `${displayDate(s.last.date)} · ${s.daysSince} dni temu` : "dodaj pierwszy"}</small></div>
+      <div class="stat"><small>Średnio dziennie</small><b>${s.daily !== null ? `${fmtValue(s.daily, 2)} ${unit}` : "—"}</b><small>${s.daily !== null ? `z ${s.readings.length} odczytów` : "potrzebne 2 odczyty"}</small></div>
+      <div class="stat"><small>Miesięcznie (szac.)</small><b class="pos">${s.monthlyCost !== null ? formatPln(s.monthlyCost) : "—"}</b><small>${s.monthlyUsage !== null ? `~${fmtValue(s.monthlyUsage, 0)} ${unit}` : ""}</small></div>
+      <div class="stat"><small>Ostatni okres</small><b class="${s.warning ? "warn-text" : ""}">${s.change !== null ? `${s.change > 0 ? "+" : ""}${s.change}%` : "—"}</b><small>${s.change !== null ? "vs średnia" : "potrzebne 3 odczyty"}</small></div>
+    </div>
+    <h2>Zużycie w miesiącach</h2>
+    <div class="card">${mediaChart(s)}</div>
+    ${months ? `<h2>Miesiące</h2><div class="card table-wrap"><table class="months">
+      <thead><tr><th scope="col">Miesiąc</th><th scope="col">Zużycie</th><th scope="col">Koszt</th><th scope="col">Z banku</th></tr></thead>
+      <tbody>${months}</tbody></table></div>` : ""}
+    <h2>Odczyty</h2>
+    <div class="card list">${readings || `<div class="empty small">Brak odczytów.</div>`}</div>
+    <div class="row-buttons"><button class="btn" data-action="edit-meter" data-id="${s.meter.id}">Edytuj licznik</button></div>
+    <p class="sub center">Zużycie w miesiącu liczone liniowo między odczytami, więc nie trzeba spisywać licznika równo 1. dnia.</p>`;
+}
+
+function openMeter(id) {
+  const m = (id && state.repo.listMeters().find((x) => x.id === id))
+    || { name: "", kind: "electricity", unit: "kWh", price_x10000: 0, fixed_monthly: 0, keyword: "" };
+  const kinds = Object.entries(METER_KINDS).map(([k, [label]]) => `<option value="${k}" ${k === m.kind ? "selected" : ""}>${label}</option>`).join("");
+  openSheet(id ? "Licznik" : "Nowy licznik", `
+    <label class="field">Nazwa<input id="f-name" value="${h(m.name)}" placeholder="np. Prąd – mieszkanie"></label>
+    <label class="field">Rodzaj<select id="f-kind">${kinds}</select></label>
+    <label class="field">Jednostka<input id="f-unit" value="${h(m.unit)}"></label>
+    <label class="field">Cena za jednostkę (zł)<input id="f-price" inputmode="decimal" value="${m.price_x10000 ? fmtValue(m.price_x10000 / 10000, 4).replace(/ /g, "") : ""}" placeholder="np. 1,05"></label>
+    ${amountField("f-fixed", "Opłaty stałe / mies. (zł)", m.fixed_monthly)}
+    <label class="field">Opis w banku (opcjonalnie)<input id="f-keyword" value="${h(m.keyword)}" placeholder="np. TAURON"></label>
+    <p class="sub">Cena razem z opłatami zmiennymi z rachunku; opłaty stałe to abonament i przesył. „Opis w banku” pokaże zapłacone rachunki obok kosztu.</p>
+    ${sheetButtons("meter", id)}`);
+}
+
+function openReading(id) {
+  const s = mediaStats(state.repo, todayISO()).find((x) => x.meter.id === state.meterId);
+  if (!s) return;
+  const r = (id && s.readings.find((x) => x.id === id)) || { date: todayISO(), value_milli: null };
+  openSheet(`Odczyt – ${s.meter.name}`, `
+    <label class="field">Data<input id="f-date" type="date" value="${h(r.date)}"></label>
+    <label class="field">Stan licznika (${h(s.meter.unit)})<input id="f-value" inputmode="decimal" value="${r.value_milli !== null ? String(r.value_milli / 1000).replace(".", ",") : ""}"
+      placeholder="${s.last ? String(s.last.value_milli / 1000).replace(".", ",") : "0"}"></label>
+    ${!id && s.last ? `<p class="sub">Poprzedni: ${fmtValue(s.last.value_milli / 1000, 3)} ${h(s.meter.unit)} (${displayDate(s.last.date)})</p>` : ""}
+    ${sheetButtons("reading", id)}`);
+  if (!id) setTimeout(() => $("#f-value")?.focus(), 250);
+}
+
+const saveMediaItem = guarded(async (kind, id) => {
+  if (kind === "meter") {
+    const price = $("#f-price").value.trim() ? parseDecimal($("#f-price").value, 4, "cena") : 0;
+    const mid = state.repo.saveMeter({ id, name: $("#f-name").value, kind: $("#f-kind").value, unit: $("#f-unit").value,
+      price_x10000: price, fixed_monthly: readAmount("f-fixed", "opłaty stałe"), keyword: $("#f-keyword").value });
+    state.meterId = mid;
+  } else {
+    state.repo.saveReading({ id, meter_id: state.meterId, date: $("#f-date").value, value_milli: parseDecimal($("#f-value").value, 3, "stan licznika") });
+  }
+  await persist();
+  closeSheet();
+  render();
+  toast("Zapisano.", "good");
+});
+
+const deleteMediaItem = guarded(async (kind, id) => {
+  if (!confirm(kind === "meter" ? "Usunąć licznik razem z odczytami?" : "Usunąć ten odczyt?")) return;
+  if (kind === "meter") { state.repo.deleteMeter(id); state.meterId = null; } else state.repo.deleteReading(id);
+  await persist();
+  closeSheet();
+  render();
+});
+
 // ------------------------------------------------------- konta i kredyty
 const MONTHS_LOCATIVE = ["styczniu", "lutym", "marcu", "kwietniu", "maju", "czerwcu", "lipcu",
   "sierpniu", "wrześniu", "październiku", "listopadzie", "grudniu"];
@@ -1081,6 +1198,11 @@ function renderMore() {
       <button class="cat-row" data-action="go" data-view="shared"><div class="cat-line"><span><b>Wspólne wydatki</b></span><span class="cat-link">›</span></div>
         <div class="sub">Kto ile zapłacił, kto komu ile oddaje, rozliczenia</div></button>
     </div>
+    <h2>Dom</h2>
+    <div class="card list">
+      <button class="cat-row" data-action="go" data-view="media"><div class="cat-line"><span><b>Media</b></span><span class="cat-link">›</span></div>
+        <div class="sub">Odczyty liczników prądu, gazu i wody, zużycie i koszt</div></button>
+    </div>
     <h2>Synchronizacja z komputerem</h2>
     <div class="card">
       <div class="sub">W telefonie: ${count} ${plural(count, "transakcja", "transakcje", "transakcji")}${first ? ` (${displayDate(first)} – ${displayDate(last)})` : ""}.<br>
@@ -1365,6 +1487,13 @@ function onClick(event) {
     case "del-goal": deleteWealth("goal", id); break;
     case "install": install(); break;
     case "edit-shared": openShared(id || null); break;
+    case "pick-meter": state.meterId = id; render(); break;
+    case "edit-meter": openMeter(id || null); break;
+    case "edit-reading": openReading(id || null); break;
+    case "save-meter": saveMediaItem("meter", id || null); break;
+    case "save-reading": saveMediaItem("reading", id || null); break;
+    case "del-meter": deleteMediaItem("meter", id); break;
+    case "del-reading": deleteMediaItem("reading", id); break;
     case "edit-settlement": openSettlement(id || null); break;
     case "shared-config": openSharedConfig(); break;
     case "save-shared": saveSharedItem("shared", id || null); break;
