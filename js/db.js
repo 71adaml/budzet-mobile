@@ -6,6 +6,12 @@ import { Categorizer, normalize } from "./categorizer.js";
 export const SCHEMA_VERSION = 4;
 export const UNCATEGORIZED = -1;
 
+/** Rodzaje składników majątku – te same klucze co w programie na komputerze. */
+export const ASSET_KINDS = {
+  account: "Konto bankowe", savings: "Oszczędności / lokata", investment: "Inwestycje",
+  property: "Nieruchomość", vehicle: "Pojazd", other: "Inne",
+};
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS categories (
     id INTEGER PRIMARY KEY,
@@ -50,6 +56,29 @@ CREATE TABLE IF NOT EXISTS recurring_hidden (
 );
 CREATE TABLE IF NOT EXISTS recurring_manual (
     keyword TEXT PRIMARY KEY
+);
+-- Konta, kredyty, cele (wersja 1.5.0 / komputer 1.7.0) – bez zmiany numeru schematu.
+CREATE TABLE IF NOT EXISTS assets (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'account',
+    balance INTEGER NOT NULL DEFAULT 0,
+    updated TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS loans (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    balance INTEGER NOT NULL DEFAULT 0,
+    payment INTEGER NOT NULL DEFAULT 0,
+    rate_bp INTEGER NOT NULL DEFAULT 0,
+    end_date TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS goals (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    target INTEGER NOT NULL DEFAULT 0,
+    saved INTEGER NOT NULL DEFAULT 0,
+    deadline TEXT NOT NULL DEFAULT ''
 );
 -- Pozycje do sum: transakcje niepodzielone oraz części transakcji podzielonych.
 CREATE VIEW IF NOT EXISTS entries AS
@@ -487,4 +516,64 @@ export class Repository {
     }
     return result;
   }
+
+  // ------------------------------------------------- konta, kredyty, cele
+  // Kwoty w groszach, oprocentowanie w punktach bazowych (7,1% = 710), daty ISO albo "".
+  listAssets() {
+    return this.all("SELECT * FROM assets ORDER BY balance DESC, name COLLATE NOCASE");
+  }
+
+  saveAsset({ id = null, name, kind = "account", balance = 0, updated }) {
+    name = String(name || "").trim();
+    if (!name) throw new UserError("Podaj nazwę konta lub składnika majątku.");
+    if (!(kind in ASSET_KINDS)) throw new UserError(`Nieznany rodzaj: ${kind}`);
+    const values = [name, kind, balance, updated];
+    if (id) {
+      this.run("UPDATE assets SET name = ?, kind = ?, balance = ?, updated = ? WHERE id = ?", [...values, id]);
+      return id;
+    }
+    this.run("INSERT INTO assets(name, kind, balance, updated) VALUES (?, ?, ?, ?)", values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteAsset(id) { this.run("DELETE FROM assets WHERE id = ?", [id]); }
+
+  listLoans() {
+    return this.all("SELECT * FROM loans ORDER BY balance DESC, name COLLATE NOCASE");
+  }
+
+  saveLoan({ id = null, name, balance = 0, payment = 0, rate_bp = 0, end_date = "" }) {
+    name = String(name || "").trim();
+    if (!name) throw new UserError("Podaj nazwę kredytu.");
+    if (balance < 0 || payment < 0 || rate_bp < 0) throw new UserError("Kwoty i oprocentowanie nie mogą być ujemne.");
+    const values = [name, balance, payment, rate_bp, end_date || ""];
+    if (id) {
+      this.run("UPDATE loans SET name = ?, balance = ?, payment = ?, rate_bp = ?, end_date = ? WHERE id = ?", [...values, id]);
+      return id;
+    }
+    this.run("INSERT INTO loans(name, balance, payment, rate_bp, end_date) VALUES (?, ?, ?, ?, ?)", values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteLoan(id) { this.run("DELETE FROM loans WHERE id = ?", [id]); }
+
+  listGoals() {
+    return this.all("SELECT * FROM goals ORDER BY deadline = '', deadline, name COLLATE NOCASE");
+  }
+
+  saveGoal({ id = null, name, target = 0, saved = 0, deadline = "" }) {
+    name = String(name || "").trim();
+    if (!name) throw new UserError("Podaj nazwę celu.");
+    if (target <= 0) throw new UserError("Kwota celu musi być większa od zera.");
+    if (saved < 0) throw new UserError("Odłożona kwota nie może być ujemna.");
+    const values = [name, target, saved, deadline || ""];
+    if (id) {
+      this.run("UPDATE goals SET name = ?, target = ?, saved = ?, deadline = ? WHERE id = ?", [...values, id]);
+      return id;
+    }
+    this.run("INSERT INTO goals(name, target, saved, deadline) VALUES (?, ?, ?, ?)", values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteGoal(id) { this.run("DELETE FROM goals WHERE id = ?", [id]); }
 }

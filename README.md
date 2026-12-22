@@ -24,6 +24,7 @@ kategorie i budżety są zapisane w pamięci iPhone'a i nigdzie nie są wysyłan
 - Import wyciągu CSV z Credit Agricole (CA24) i PKO BP; inne banki (np. mBank, ING) rozpoznawane automatycznie po nazwach kolumn.
 - Automatyczne kategorie (te same reguły co na komputerze).
 - **Pulpit**: saldo miesiąca z linią salda narastająco, przychody, wydatki, stopa oszczędności, prognoza na koniec miesiąca, wydatki wg kategorii, przychody i wydatki z 6 miesięcy, przychody wg źródeł i podsumowanie miesięcy.
+- **Konta i kredyty** (Więcej → Moduły albo kafelki na Pulpicie): konta i majątek, kredyty, wartość netto, plan spłaty długów (lawina / kula śnieżna z nadpłatą), cele oszczędnościowe. Te same dane co w programie na komputerze.
 - Lista transakcji z wyszukiwaniem, zmiana kategorii, notatki, nowe reguły.
 - Budżety (limity na kategorie) z kopiowaniem z poprzedniego miesiąca; stuknięcie kategorii pokazuje jej wydatki w danym miesiącu.
 - Ten sam plik bazy `budget.db` co program na Windows – można przenosić dane w obie strony.
@@ -48,7 +49,7 @@ Czysty HTML/CSS/JS bez kompilacji, baza SQLite przez [sql.js](https://github.com
 Logika w `js/` odpowiada modułom `logic/` programu na Windows (schemat bazy w wersji 4).
 Przy każdej zmianie plików podbij `VERSION` w `sw.js` i `APP_VERSION` w `js/app.js`.
 
-Test innych banków: `node tests/banks.test.mjs`.
+Testy: `node tests/banks.test.mjs`, `node tests/dashboard.test.mjs`, `node tests/wealth.test.mjs`.
 
 Test zgodności z programem na Windows (wymaga Node i kodu programu):
 

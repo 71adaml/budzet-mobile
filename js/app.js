@@ -1,17 +1,18 @@
 // Budżet domowy – wersja na iPhone. Interfejs aplikacji.
 
-import { Repository, DEFAULT_PROFILES, MOBILE_PROFILES, UNCATEGORIZED, UserError } from "./db.js";
+import { Repository, DEFAULT_PROFILES, MOBILE_PROFILES, UNCATEGORIZED, UserError, ASSET_KINDS } from "./db.js";
 import { parseWithBestProfile, detectProfile } from "./importer.js";
 import { suggestKeyword } from "./categorizer.js";
 import * as store from "./store.js";
 import { monthRows, savingsRate, linePoints } from "./dashboard.js";
+import { wealthSummary, simulate, baseline, monthAfter, monthlyNeeded, AVALANCHE, SNOWBALL } from "./wealth.js";
 import {
   formatPln, monthLabel, monthShortLabel, shiftMonth, currentMonth, monthStart, monthEnd,
   monthOf, daysInMonth, todayISO, displayDate, dayHeader, escapeHtml as h, parseUserAmount,
   formatNumber,
 } from "./format.js";
 
-export const APP_VERSION = "1.4.0";
+export const APP_VERSION = "1.5.0";
 
 const state = {
   SQL: null,
@@ -23,6 +24,7 @@ const state = {
   pendingImport: null,  // podgląd importu
   lastImport: null,
   meta: { dirty: false, savedToFileAt: null, openedFile: null },
+  plan: { strategy: AVALANCHE, extra: 0 },
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -106,7 +108,7 @@ function guarded(fn) {
 }
 
 // ---------------------------------------------------------------- render
-const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej" };
+const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty" };
 
 function render() {
   const withMonth = ["summary", "transactions", "budgets"].includes(state.view);
@@ -115,10 +117,10 @@ function render() {
   $("#month-label").textContent = monthLabel(state.month);
   $("#sync-dot").hidden = !state.meta.dirty || !state.repo?.transactionCount();
   document.querySelectorAll(".tabbar button").forEach((b) => {
-    b.classList.toggle("active", b.dataset.view === state.view);
+    b.classList.toggle("active", b.dataset.view === (state.view === "accounts" ? "more" : state.view));
   });
   const view = { summary: renderSummary, transactions: renderTransactions, import: renderImport,
-    budgets: renderBudgets, more: renderMore }[state.view];
+    budgets: renderBudgets, more: renderMore, accounts: renderAccounts }[state.view];
   $("#view").innerHTML = view();
   bindView();
 }
@@ -221,6 +223,7 @@ function renderSummary() {
       <div class="stat"><small>Stopa oszczędności</small><b>${rate === null ? "—" : `${rate}%`}</b></div>
       <div class="stat"><small>${projected !== null ? "Prognoza wydatków" : "Operacje"}</small><b>${projected !== null ? formatPln(projected) : history[history.length - 1].operations}</b></div>
     </div>
+    ${wealthTiles()}
     ${uncategorized ? `<button class="banner" data-action="filter-cat" data-cat="${UNCATEGORIZED}">
       ${uncategorized} ${plural(uncategorized, "transakcja", "transakcje", "transakcji")} bez kategorii – przypisz ›</button>` : ""}
     <h2>Wydatki wg kategorii</h2>
@@ -235,6 +238,185 @@ function renderSummary() {
       <thead><tr><th scope="col">Miesiąc</th><th scope="col">Przychody</th><th scope="col">Wydatki</th><th scope="col">Saldo</th><th scope="col">Oszcz.</th></tr></thead>
       <tbody>${table}</tbody></table></div>`;
 }
+
+// ------------------------------------------------------- konta i kredyty
+const MONTHS_LOCATIVE = ["styczniu", "lutym", "marcu", "kwietniu", "maju", "czerwcu", "lipcu",
+  "sierpniu", "wrześniu", "październiku", "listopadzie", "grudniu"];
+const inMonth = (month) => `w ${MONTHS_LOCATIVE[Number(month.slice(5, 7)) - 1]} ${month.slice(0, 4)}`;
+const ratePct = (bp) => `${(bp / 100).toLocaleString("pl-PL", { maximumFractionDigits: 2 })}%`;
+const inputAmount = (grosze) => (grosze ? (grosze / 100).toFixed(2).replace(".", ",") : "");
+
+function wealthTiles() {
+  const assets = state.repo.listAssets();
+  const loans = state.repo.listLoans();
+  const w = wealthSummary(assets, loans);
+  const empty = !assets.length && !loans.length;
+  return `<button class="stats two tiles-link" data-action="go" data-view="accounts" aria-label="Konta i kredyty">
+      <div class="stat"><small>Wartość netto</small><b>${empty ? "—" : formatPln(w.netWorth)}</b></div>
+      <div class="stat"><small>Zadłużenie</small><b class="${w.debts ? "warn-text" : ""}">${empty ? "dodaj ›" : formatPln(w.debts)}</b></div>
+    </button>`;
+}
+
+function renderAccounts() {
+  const repo = state.repo;
+  const assets = repo.listAssets();
+  const loans = repo.listLoans();
+  const goals = repo.listGoals();
+  const w = wealthSummary(assets, loans);
+  const today = todayISO();
+  const assetRows = assets.map((a) => `
+    <button class="tx" data-action="edit-asset" data-id="${a.id}">
+      <div class="tx-main"><div class="desc">${h(a.name)}</div>
+        <div class="meta"><span class="chip">${h(ASSET_KINDS[a.kind] || a.kind)}</span>${a.updated ? `<span class="note-ico">${displayDate(a.updated)}</span>` : ""}</div></div>
+      <b>${formatPln(a.balance)}</b></button>`).join("");
+  const loanRows = loans.map((l) => `
+    <button class="tx" data-action="edit-loan" data-id="${l.id}">
+      <div class="tx-main"><div class="desc">${h(l.name)}</div>
+        <div class="meta"><span class="chip">rata ${formatPln(l.payment)}</span><span class="chip">${ratePct(l.rate_bp)}</span></div></div>
+      <b>${formatPln(l.balance)}</b></button>`).join("");
+
+  let plan = `<div class="empty small">Dodaj kredyty, żeby zobaczyć kolejność i termin spłaty.</div>`;
+  const active = loans.filter((l) => l.balance > 0);
+  if (active.length) {
+    const start = today.slice(0, 7);
+    const p = simulate(active, state.plan.extra, state.plan.strategy);
+    const b = baseline(active);
+    const steps = p.results.map((r, i) => `<li><b>${h(r.loan.name)}</b> – ${r.months === null
+      ? '<span class="bad">rata nie pokrywa odsetek</span>' : `spłacony ${inMonth(monthAfter(start, r.months))}`}</li>`).join("");
+    let result = "Przynajmniej jeden kredyt nie spłaca się przy obecnej racie. Zwiększ ratę albo nadpłatę.";
+    if (p.months !== null) {
+      result = `Wszystkie długi spłacone <b>${inMonth(monthAfter(start, p.months))}</b>, odsetki razem ok. <b>${formatPln(Math.round(p.interest / 100) * 100)}</b>.`;
+      if (b.months !== null && (b.months > p.months || b.interest > p.interest)) {
+        const diff = b.months - p.months;
+        const years = Math.floor(diff / 12);
+        const months = diff % 12;
+        const yearWord = years === 1 ? "rok" : (years % 10 >= 2 && years % 10 <= 4 && (years % 100 < 12 || years % 100 > 14) ? "lata" : "lat");
+        const span = [years ? `${years} ${yearWord}` : "", months ? `${months} mies.` : ""].filter(Boolean).join(" ") || "0 mies.";
+        result += `<br>Bez nadpłat: <b>${span} później</b>, odsetki większe o <b>${formatPln(Math.round((b.interest - p.interest) / 100) * 100)}</b>.`;
+      }
+    }
+    plan = `
+      <label class="field">Strategia<select id="plan-strategy">
+        <option value="${AVALANCHE}" ${state.plan.strategy === AVALANCHE ? "selected" : ""}>Lawina: najpierw najwyżej oprocentowany</option>
+        <option value="${SNOWBALL}" ${state.plan.strategy === SNOWBALL ? "selected" : ""}>Kula śnieżna: najpierw najmniejszy dług</option>
+      </select></label>
+      <label class="field">Dodatkowa nadpłata miesięcznie (zł)<input id="plan-extra" inputmode="decimal" value="${inputAmount(state.plan.extra)}" placeholder="0"></label>
+      <ol class="plan-steps">${steps}</ol>
+      <div class="note ok-note">${result}</div>`;
+  }
+
+  const goalRows = goals.map((g) => {
+    const pct = Math.min(100, (g.saved / g.target) * 100);
+    const needed = monthlyNeeded(g, today);
+    const late = g.saved < g.target && g.deadline && g.deadline < today;
+    const note = g.saved >= g.target ? "Cel osiągnięty!"
+      : late ? `Termin minął, brakuje ${formatPln(g.target - g.saved)}`
+      : needed !== null ? `Odkładaj ${formatPln(needed)} miesięcznie, żeby zdążyć`
+      : `Brakuje ${formatPln(g.target - g.saved)}`;
+    return `<button class="cat-row" data-action="edit-goal" data-id="${g.id}">
+      <div class="cat-line"><span>${h(g.name)}</span><b>${Math.round(pct)}%</b></div>
+      <div class="bar"><span class="${late ? "warn" : ""}" style="width:${pct}%"></span></div>
+      <div class="sub">${formatPln(g.saved)} / ${formatPln(g.target)}${g.deadline ? ` · do ${displayDate(g.deadline)}` : ""} · ${note}</div>
+    </button>`;
+  }).join("");
+
+  return `
+    <div class="stats two">
+      <div class="stat"><small>Aktywa</small><b class="pos">${formatPln(w.assets)}</b></div>
+      <div class="stat"><small>Zadłużenie</small><b class="${w.debts ? "warn-text" : ""}">${formatPln(w.debts)}</b></div>
+      <div class="stat"><small>Wartość netto</small><b>${formatPln(w.netWorth)}</b></div>
+      <div class="stat"><small>Raty miesięcznie</small><b>${formatPln(w.monthlyPayments)}</b></div>
+    </div>
+    <h2>Konta i majątek</h2>
+    <div class="card list">${assetRows || `<div class="empty small">Brak kont. Stan wpisujesz ręcznie, np. raz w miesiącu.</div>`}</div>
+    <button class="btn" data-action="edit-asset">+ Konto lub majątek</button>
+    <h2>Kredyty i zobowiązania</h2>
+    <div class="card list">${loanRows || `<div class="empty small">Brak kredytów.</div>`}</div>
+    <button class="btn" data-action="edit-loan">+ Kredyt</button>
+    <h2>Plan spłaty długów</h2>
+    <div class="card">${plan}</div>
+    <h2>Cele oszczędnościowe</h2>
+    <div class="card list">${goalRows || `<div class="empty small">Dodaj cel, np. wakacje albo poduszkę bezpieczeństwa.</div>`}</div>
+    <button class="btn" data-action="edit-goal">+ Cel</button>
+    <p class="sub center">Te same dane co w programie na komputerze (Konta i kredyty) – przenoszą się razem z plikiem bazy.</p>`;
+}
+
+function amountField(id, label, grosze) {
+  return `<label class="field">${label}<input id="${id}" inputmode="decimal" value="${inputAmount(grosze)}" placeholder="0,00"></label>`;
+}
+
+function readAmount(id, label) {
+  const value = parseUserAmount($(`#${id}`).value);
+  if (value === null) throw new UserError(`Niepoprawna kwota: ${label}.`);
+  return value;
+}
+
+function sheetButtons(kind, id) {
+  return `<div class="row-buttons">
+    ${id ? `<button class="btn danger" data-action="del-${kind}" data-id="${id}">Usuń</button>` : ""}
+    <button class="btn primary" data-action="save-${kind}" data-id="${id || ""}">Zapisz</button></div>`;
+}
+
+function openAsset(id) {
+  const a = (id && state.repo.listAssets().find((x) => x.id === id)) || { name: "", kind: "account", balance: 0 };
+  openSheet(id ? "Konto lub majątek" : "Nowe konto lub majątek", `
+    <label class="field">Nazwa<input id="f-name" value="${h(a.name)}" placeholder="np. Konto osobiste, Lokata, Mieszkanie"></label>
+    <label class="field">Rodzaj<select id="f-kind">${Object.entries(ASSET_KINDS).map(([k, v]) =>
+      `<option value="${k}" ${k === a.kind ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+    ${amountField("f-balance", "Stan / wartość (zł)", a.balance)}
+    ${sheetButtons("asset", id)}`);
+}
+
+function openLoan(id) {
+  const l = (id && state.repo.listLoans().find((x) => x.id === id)) || { name: "", balance: 0, payment: 0, rate_bp: 0, end_date: "" };
+  openSheet(id ? "Kredyt" : "Nowy kredyt", `
+    <label class="field">Nazwa<input id="f-name" value="${h(l.name)}" placeholder="np. Hipoteka, Karta kredytowa"></label>
+    ${amountField("f-balance", "Zostało do spłaty (zł)", l.balance)}
+    ${amountField("f-payment", "Rata miesięczna (zł)", l.payment)}
+    <label class="field">Oprocentowanie roczne (%)<input id="f-rate" inputmode="decimal" value="${l.rate_bp ? String(l.rate_bp / 100).replace(".", ",") : ""}" placeholder="0"></label>
+    <label class="field">Koniec spłaty (opcjonalnie)<input id="f-date" type="date" value="${h(l.end_date)}"></label>
+    ${sheetButtons("loan", id)}`);
+}
+
+function openGoal(id) {
+  const g = (id && state.repo.listGoals().find((x) => x.id === id)) || { name: "", target: 0, saved: 0, deadline: "" };
+  openSheet(id ? "Cel oszczędnościowy" : "Nowy cel", `
+    <label class="field">Nazwa<input id="f-name" value="${h(g.name)}" placeholder="np. Wakacje 2027"></label>
+    ${amountField("f-target", "Cel (zł)", g.target)}
+    ${amountField("f-saved", "Już odłożone (zł)", g.saved)}
+    ${id ? amountField("f-deposit", "Dopłać teraz (zł)", 0) : ""}
+    <label class="field">Termin (opcjonalnie)<input id="f-date" type="date" value="${h(g.deadline)}"></label>
+    ${sheetButtons("goal", id)}`);
+}
+
+const saveWealth = guarded(async (kind, id) => {
+  const repo = state.repo;
+  const name = $("#f-name").value;
+  if (kind === "asset") {
+    repo.saveAsset({ id, name, kind: $("#f-kind").value, balance: readAmount("f-balance", "stan"), updated: todayISO() });
+  } else if (kind === "loan") {
+    const rate = parseUserAmount($("#f-rate").value);
+    if (rate === null) throw new UserError("Niepoprawne oprocentowanie.");
+    repo.saveLoan({ id, name, balance: readAmount("f-balance", "do spłaty"), payment: readAmount("f-payment", "rata"),
+      rate_bp: rate, end_date: $("#f-date").value });
+  } else {
+    const deposit = id ? readAmount("f-deposit", "dopłata") : 0;
+    repo.saveGoal({ id, name, target: readAmount("f-target", "cel"), saved: readAmount("f-saved", "odłożone") + deposit,
+      deadline: $("#f-date").value });
+  }
+  await persist();
+  closeSheet();
+  render();
+  toast("Zapisano.", "good");
+});
+
+const deleteWealth = guarded(async (kind, id) => {
+  if (!confirm("Usunąć tę pozycję?")) return;
+  ({ asset: () => state.repo.deleteAsset(id), loan: () => state.repo.deleteLoan(id), goal: () => state.repo.deleteGoal(id) })[kind]();
+  await persist();
+  closeSheet();
+  render();
+});
 
 function plural(n, one, few, many) {
   if (n === 1) return one;
@@ -509,6 +691,11 @@ function renderMore() {
       (wtedy masz tu wszystkie transakcje, kategorie, reguły i budżety) albo od razu zaimportować wyciąg CSV.</p>
       <button class="btn primary" data-action="go" data-view="import">Importuj wyciąg CSV</button></div>` : ""}
     ${installCard()}
+    <h2>Moduły</h2>
+    <div class="card list">
+      <button class="cat-row" data-action="go" data-view="accounts"><div class="cat-line"><span><b>Konta i kredyty</b></span><span class="cat-link">›</span></div>
+        <div class="sub">Wartość netto, plan spłaty długów, cele oszczędnościowe</div></button>
+    </div>
     <h2>Synchronizacja z komputerem</h2>
     <div class="card">
       <div class="sub">W telefonie: ${count} ${plural(count, "transakcja", "transakcje", "transakcji")}${first ? ` (${displayDate(first)} – ${displayDate(last)})` : ""}.<br>
@@ -672,6 +859,17 @@ window.addEventListener("popstate", () => { if (!$("#sheet").hidden) hideSheet()
 
 // ---------------------------------------------------------------- events
 function bindView() {
+  const strategy = $("#plan-strategy");
+  if (strategy) {
+    strategy.addEventListener("change", () => { state.plan.strategy = strategy.value; render(); });
+    const extra = $("#plan-extra");
+    extra.addEventListener("change", () => {
+      const value = parseUserAmount(extra.value);
+      if (value === null) { toast("Niepoprawna kwota nadpłaty.", "bad"); return; }
+      state.plan.extra = value;
+      render();
+    });
+  }
   const search = $("#search");
   if (search) {
     search.addEventListener("input", () => {
@@ -748,6 +946,15 @@ function onClick(event) {
     case "del-rule": deleteRule(id); break;
     case "add-cat": addCategory(); break;
     case "wipe": wipe(); break;
+    case "edit-asset": openAsset(id || null); break;
+    case "edit-loan": openLoan(id || null); break;
+    case "edit-goal": openGoal(id || null); break;
+    case "save-asset": saveWealth("asset", id || null); break;
+    case "save-loan": saveWealth("loan", id || null); break;
+    case "save-goal": saveWealth("goal", id || null); break;
+    case "del-asset": deleteWealth("asset", id); break;
+    case "del-loan": deleteWealth("loan", id); break;
+    case "del-goal": deleteWealth("goal", id); break;
     case "install": install(); break;
     default: break;
   }

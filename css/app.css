@@ -33,6 +33,7 @@
 }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
 html { -webkit-text-size-adjust: 100%; }
 body {
   margin: 0;
@@ -221,3 +222,11 @@ table.months th[scope="row"], table.months thead th:first-child { text-align: le
 table.months tbody tr:last-child th, table.months tbody tr:last-child td { border-bottom: 0; }
 table.months tr.current { background: var(--accent-soft); }
 .link { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font-weight: 600; }
+
+/* Konta i kredyty (1.5.0) */
+.tiles-link { display: grid; width: 100%; border: 0; padding: 0; background: none; text-align: left; cursor: pointer; }
+.warn-text { color: #b45309; }
+@media (prefers-color-scheme: dark) { .warn-text { color: #fbbf24; } }
+.plan-steps { margin: 8px 0; padding-left: 22px; font-size: 14px; }
+.plan-steps li { margin: 3px 0; }
+.ok-note { background: var(--accent-soft); margin: 8px 0 0; }
