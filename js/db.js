@@ -89,6 +89,26 @@ CREATE TABLE IF NOT EXISTS planned_paid (
     paid_on TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (payment_id, due_date)
 );
+CREATE TABLE IF NOT EXISTS shared_expenses (
+    id INTEGER PRIMARY KEY,
+    date TEXT NOT NULL,
+    description TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    paid_by TEXT NOT NULL DEFAULT 'me',
+    my_share INTEGER NOT NULL DEFAULT 50,
+    transaction_id INTEGER UNIQUE REFERENCES transactions(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS shared_settlements (
+    id INTEGER PRIMARY KEY,
+    date TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    paid_by TEXT NOT NULL DEFAULT 'partner',
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS shared_config (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS goals (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
@@ -657,4 +677,68 @@ export class Repository {
       WHERE t.amount < 0 AND t.date >= ? AND t.date <= ? AND COALESCE(c.is_transfer, 0) = 0
       ORDER BY t.date, t.id`, [start, end]);
   }
+
+  // ------------------------------------------------------- wspólne wydatki
+  sharedConfig() {
+    const config = { me_name: "Ja", partner_name: "Druga osoba", my_share: "50" };
+    for (const r of this.all("SELECT key, value FROM shared_config")) config[r.key] = r.value;
+    return { meName: config.me_name, partnerName: config.partner_name, myShare: Number(config.my_share) };
+  }
+
+  setSharedConfig(meName, partnerName, myShare) {
+    if (!(Number.isInteger(myShare) && myShare >= 0 && myShare <= 100)) throw new UserError("Udział musi być od 0 do 100%.");
+    const values = { me_name: String(meName || "").trim() || "Ja", partner_name: String(partnerName || "").trim() || "Druga osoba", my_share: String(myShare) };
+    this.transaction(() => {
+      for (const [k, v] of Object.entries(values)) this.run("INSERT OR REPLACE INTO shared_config(key, value) VALUES (?, ?)", [k, v]);
+    });
+  }
+
+  listShared(start = null, end = null) {
+    return start
+      ? this.all("SELECT * FROM shared_expenses WHERE date BETWEEN ? AND ? ORDER BY date DESC, id DESC", [start, end])
+      : this.all("SELECT * FROM shared_expenses ORDER BY date DESC, id DESC");
+  }
+
+  saveShared({ id = null, date, description, amount, paid_by = "me", my_share = 50, transaction_id = null }) {
+    description = String(description || "").trim();
+    if (!description) throw new UserError("Podaj opis wydatku.");
+    if (!(amount > 0)) throw new UserError("Kwota musi być większa od zera.");
+    if (!["me", "partner"].includes(paid_by)) throw new UserError("Nieznana osoba.");
+    if (!(Number.isInteger(my_share) && my_share >= 0 && my_share <= 100)) throw new UserError("Udział musi być od 0 do 100%.");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) throw new UserError("Podaj datę.");
+    const values = [date, description, amount, paid_by, my_share, transaction_id];
+    if (id) {
+      this.run(`UPDATE shared_expenses SET date = ?, description = ?, amount = ?, paid_by = ?, my_share = ?,
+        transaction_id = ? WHERE id = ?`, [...values, id]);
+      return id;
+    }
+    this.run(`INSERT INTO shared_expenses(date, description, amount, paid_by, my_share, transaction_id)
+      VALUES (?, ?, ?, ?, ?, ?)`, values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteShared(id) { this.run("DELETE FROM shared_expenses WHERE id = ?", [id]); }
+
+  sharedTransactionIds() {
+    return new Set(this.all("SELECT transaction_id FROM shared_expenses WHERE transaction_id IS NOT NULL").map((r) => r.transaction_id));
+  }
+
+  listSettlements() {
+    return this.all("SELECT * FROM shared_settlements ORDER BY date DESC, id DESC");
+  }
+
+  saveSettlement({ id = null, date, amount, paid_by = "partner", note = "" }) {
+    if (!(amount > 0)) throw new UserError("Kwota musi być większa od zera.");
+    if (!["me", "partner"].includes(paid_by)) throw new UserError("Nieznana osoba.");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) throw new UserError("Podaj datę.");
+    const values = [date, amount, paid_by, String(note || "").trim()];
+    if (id) {
+      this.run("UPDATE shared_settlements SET date = ?, amount = ?, paid_by = ?, note = ? WHERE id = ?", [...values, id]);
+      return id;
+    }
+    this.run("INSERT INTO shared_settlements(date, amount, paid_by, note) VALUES (?, ?, ?, ?)", values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteSettlement(id) { this.run("DELETE FROM shared_settlements WHERE id = ?", [id]); }
 }

@@ -27,6 +27,7 @@ kategorie i budżety są zapisane w pamięci iPhone'a i nigdzie nie są wysyłan
 - **Konta i kredyty** (Więcej → Moduły albo kafelki na Pulpicie): konta i majątek, kredyty, wartość netto, plan spłaty długów (lawina / kula śnieżna z nadpłatą), cele oszczędnościowe. Te same dane co w programie na komputerze.
 - **Kalendarz płatności** (Więcej → Moduły albo karta „Do zapłaty w 7 dni” na Pulpicie): raty i rachunki w kalendarzu miesiąca, przypomnienie N dni przed terminem (baner i liczba na ikonie aplikacji), odhaczanie ręcznie albo samo po imporcie, gdy opis przelewu zawiera „opis w banku”. Tabele `planned_payments` i `planned_paid` wspólne z programem 1.8.0 na komputerze.
 - **Cashflow** (Więcej → Moduły): prognoza salda kont dzień po dniu na 3, 6 lub 12 miesięcy (saldo kont bieżących, średnie wpływy w typowym dniu wypłaty, terminy z kalendarza płatności, wydatki zmienne), wykres z progiem ostrzeżenia i tabela miesięcy. Próg i horyzont zapamiętuje telefon.
+- **Wspólne wydatki** (Więcej → Moduły): wydatki dzielone z drugą osobą (domyślnie 50/50, imiona i podział do ustawienia), saldo „kto komu ile oddaje” od początku, „Rozlicz teraz” i ręczne wyrównania. Swój wydatek z banku oznaczysz w Transakcjach (arkusz transakcji → „Wspólny wydatek”). Te same tabele co w programie 1.10.0 na komputerze.
 - Lista transakcji z wyszukiwaniem, zmiana kategorii, notatki, nowe reguły.
 - Budżety (limity na kategorie) z kopiowaniem z poprzedniego miesiąca; stuknięcie kategorii pokazuje jej wydatki w danym miesiącu.
 - Ten sam plik bazy `budget.db` co program na Windows – można przenosić dane w obie strony.
@@ -51,7 +52,7 @@ Czysty HTML/CSS/JS bez kompilacji, baza SQLite przez [sql.js](https://github.com
 Logika w `js/` odpowiada modułom `logic/` programu na Windows (schemat bazy w wersji 4).
 Przy każdej zmianie plików podbij `VERSION` w `sw.js` i `APP_VERSION` w `js/app.js`.
 
-Testy: `node tests/banks.test.mjs`, `node tests/dashboard.test.mjs`, `node tests/wealth.test.mjs`, `node tests/planner.test.mjs`, `node tests/cashflow.test.mjs`.
+Testy: `node tests/banks.test.mjs`, `node tests/dashboard.test.mjs`, `node tests/wealth.test.mjs`, `node tests/planner.test.mjs`, `node tests/cashflow.test.mjs`, `node tests/shared.test.mjs`.
 
 Test zgodności z programem na Windows (wymaga Node i kodu programu):
 

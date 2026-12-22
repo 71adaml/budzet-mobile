@@ -8,6 +8,7 @@ import { monthRows, savingsRate, linePoints } from "./dashboard.js";
 import { plannerOccurrences, upcoming as plannerUpcoming, reminders as plannerReminders, status as occStatus,
   summarize as plannerSummary, daysBetween, REPEAT_LABELS } from "./planner.js";
 import { forecast as cashflowForecast, DEFAULT_HORIZON, DEFAULT_THRESHOLD } from "./cashflow.js";
+import { summarize as sharedSummary, balanceText, settleUp, fromTransaction, expenseBalance } from "./shared.js";
 import { wealthSummary, simulate, baseline, monthAfter, monthlyNeeded, AVALANCHE, SNOWBALL } from "./wealth.js";
 import {
   formatPln, monthLabel, monthShortLabel, shiftMonth, currentMonth, monthStart, monthEnd,
@@ -15,7 +16,7 @@ import {
   formatNumber,
 } from "./format.js";
 
-export const APP_VERSION = "1.7.0";
+export const APP_VERSION = "1.8.0";
 
 const state = {
   SQL: null,
@@ -117,11 +118,11 @@ function guarded(fn) {
 }
 
 // ---------------------------------------------------------------- render
-const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty", planner: "Kalendarz płatności", cashflow: "Cashflow" };
-const MODULE_VIEWS = ["accounts", "planner", "cashflow"]; // otwierane z Więcej → Moduły
+const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty", planner: "Kalendarz płatności", cashflow: "Cashflow", shared: "Wspólne wydatki" };
+const MODULE_VIEWS = ["accounts", "planner", "cashflow", "shared"]; // otwierane z Więcej → Moduły
 
 function render() {
-  const withMonth = ["summary", "transactions", "budgets", "planner"].includes(state.view);
+  const withMonth = ["summary", "transactions", "budgets", "planner", "shared"].includes(state.view);
   $("#title").textContent = TITLES[state.view];
   $("#month-bar").hidden = !withMonth;
   $("#month-label").textContent = monthLabel(state.month);
@@ -130,7 +131,7 @@ function render() {
     b.classList.toggle("active", b.dataset.view === (MODULE_VIEWS.includes(state.view) ? "more" : state.view));
   });
   const view = { summary: renderSummary, transactions: renderTransactions, import: renderImport,
-    budgets: renderBudgets, more: renderMore, accounts: renderAccounts, planner: renderPlanner, cashflow: renderCashflow }[state.view];
+    budgets: renderBudgets, more: renderMore, accounts: renderAccounts, planner: renderPlanner, cashflow: renderCashflow, shared: renderShared }[state.view];
   $("#view").innerHTML = view();
   bindView();
   updateBadge();
@@ -482,6 +483,138 @@ function renderCashflow() {
     </div>`;
 }
 
+// -------------------------------------------------------- wspólne wydatki
+function renderShared() {
+  const repo = state.repo;
+  const cfg = repo.sharedConfig();
+  const who = (p) => (p === "me" ? cfg.meName : cfg.partnerName);
+  const items = repo.listShared(monthStart(state.month), monthEnd(state.month));
+  const settlements = repo.listSettlements();
+  const s = sharedSummary(items, repo.listShared(), settlements);
+  const rows = items.map((e) => {
+    const b = expenseBalance(e);
+    return `<button class="tx" data-action="edit-shared" data-id="${e.id}">
+      <div class="tx-main"><div class="desc">${h(e.description)}</div>
+        <div class="meta"><span class="chip">${displayDate(e.date).slice(0, 5)}</span><span class="chip">${h(who(e.paid_by))}</span><span class="note-ico">${e.my_share}/${100 - e.my_share}${e.transaction_id ? " · z banku" : ""}</span></div></div>
+      <div class="right"><b>${formatPln(e.amount)}</b><small class="${b >= 0 ? "pos" : "neg"}">${formatPln(b, true)}</small></div></button>`;
+  }).join("");
+  const settleRows = settlements.slice(0, 10).map((x) => `
+    <button class="tx" data-action="edit-settlement" data-id="${x.id}"><div class="tx-main"><div class="desc">${h(who(x.paid_by))} oddał(a)</div>
+      <div class="meta"><span class="chip">${displayDate(x.date)}</span>${x.note ? `<span class="note-ico">${h(x.note)}</span>` : ""}</div></div>
+      <b>${formatPln(x.amount)}</b></button>`).join("");
+  return `
+    <section class="card balance-card">
+      <small class="sub">Do wyrównania (wszystkie miesiące)</small>
+      <b class="${s.balance === 0 ? "pos" : ""}">${h(balanceText(s.balance, cfg.meName, cfg.partnerName, formatPln))}</b>
+      ${s.balance ? `<button class="btn primary" data-action="settle">Rozlicz teraz</button>` : ""}
+    </section>
+    <div class="stats two">
+      <div class="stat"><small>Zapłacił(a): ${h(cfg.meName)}</small><b>${formatPln(s.paidMe)}</b></div>
+      <div class="stat"><small>Zapłacił(a): ${h(cfg.partnerName)}</small><b>${formatPln(s.paidPartner)}</b></div>
+      <div class="stat"><small>Udział: ${h(cfg.meName)}</small><b>${formatPln(s.myCost)}</b><small>${h(cfg.partnerName)}: ${formatPln(s.partnerCost)}</small></div>
+      <div class="stat"><small>Bilans miesiąca</small><b class="${s.monthBalance >= 0 ? "pos" : "neg"}">${formatPln(s.monthBalance, true)}</b><small>${s.count} ${plural(s.count, "wydatek", "wydatki", "wydatków")}</small></div>
+    </div>
+    <h2>Wydatki w miesiącu</h2>
+    <div class="card list">${rows || `<div class="empty small">Brak wspólnych wydatków. Swój wydatek z banku oznaczysz w Transakcjach (stuknij transakcję → „Wspólny wydatek”).</div>`}</div>
+    <div class="row-buttons"><button class="btn primary" data-action="edit-shared">+ Wydatek</button><button class="btn" data-action="shared-config">Podział i osoby</button></div>
+    <h2>Wyrównania</h2>
+    <div class="card list">${settleRows || `<div class="empty small">Brak wyrównań.</div>`}</div>
+    <button class="btn" data-action="edit-settlement">+ Wyrównanie</button>
+    <p class="sub center">${h(cfg.meName)} i ${h(cfg.partnerName)} · domyślny podział ${cfg.myShare}/${100 - cfg.myShare}. Bilans na plus: ${h(cfg.partnerName)} jest winna/winien Tobie.</p>`;
+}
+
+function personOptions(cfg, selected) {
+  return [["me", cfg.meName], ["partner", cfg.partnerName]].map(([k, v]) =>
+    `<option value="${k}" ${k === selected ? "selected" : ""}>${h(v)}</option>`).join("");
+}
+
+function openShared(id) {
+  const cfg = state.repo.sharedConfig();
+  const e = (id && state.repo.listShared().find((x) => x.id === id))
+    || { date: todayISO() < monthEnd(state.month) ? todayISO() : monthEnd(state.month), description: "", amount: 0, paid_by: "partner", my_share: cfg.myShare, transaction_id: null };
+  openSheet(id ? "Wspólny wydatek" : "Nowy wspólny wydatek", `
+    <label class="field">Data<input id="f-date" type="date" value="${h(e.date)}"></label>
+    <label class="field">Opis<input id="f-name" value="${h(e.description)}" placeholder="np. Zakupy, Prąd, Wakacje"></label>
+    ${amountField("f-amount", "Kwota (zł)", e.amount)}
+    <label class="field">Zapłacił(a)<select id="f-paid">${personOptions(cfg, e.paid_by)}</select></label>
+    <label class="field">Udział – ${h(cfg.meName)} (%)<input id="f-share" type="number" inputmode="numeric" min="0" max="100" value="${e.my_share}"></label>
+    <input type="hidden" id="f-tx" value="${e.transaction_id ?? ""}">
+    ${sheetButtons("shared", id)}`);
+}
+
+function openSettlement(id) {
+  const cfg = state.repo.sharedConfig();
+  const all = state.repo.listShared();
+  const balance = sharedSummary([], all, state.repo.listSettlements()).balance;
+  const x = (id && state.repo.listSettlements().find((r) => r.id === id))
+    || settleUp(balance, todayISO()) || { date: todayISO(), amount: 0, paid_by: "partner", note: "" };
+  openSheet(id ? "Wyrównanie" : "Nowe wyrównanie", `
+    <label class="field">Data<input id="f-date" type="date" value="${h(x.date)}"></label>
+    ${amountField("f-amount", "Kwota (zł)", x.amount)}
+    <label class="field">Oddał(a)<select id="f-paid">${personOptions(cfg, x.paid_by)}</select></label>
+    <label class="field">Notatka<input id="f-name" value="${h(x.note)}"></label>
+    ${sheetButtons("settlement", id)}`);
+}
+
+function openSharedConfig() {
+  const cfg = state.repo.sharedConfig();
+  openSheet("Podział i osoby", `
+    <label class="field">Ja<input id="f-me" value="${h(cfg.meName)}"></label>
+    <label class="field">Druga osoba<input id="f-partner" value="${h(cfg.partnerName)}"></label>
+    <label class="field">Mój domyślny udział (%)<input id="f-share" type="number" inputmode="numeric" min="0" max="100" value="${cfg.myShare}"></label>
+    <div class="row-buttons"><button class="btn primary" data-action="save-shared-config">Zapisz</button></div>`);
+}
+
+const readShare = () => {
+  const share = Number($("#f-share").value);
+  if (!Number.isInteger(share)) throw new UserError("Udział podaj w procentach (0–100).");
+  return share;
+};
+
+const saveSharedItem = guarded(async (kind, id) => {
+  if (kind === "shared") {
+    state.repo.saveShared({ id, date: $("#f-date").value, description: $("#f-name").value, amount: readAmount("f-amount", "kwota"),
+      paid_by: $("#f-paid").value, my_share: readShare(), transaction_id: $("#f-tx").value ? Number($("#f-tx").value) : null });
+  } else if (kind === "settlement") {
+    state.repo.saveSettlement({ id, date: $("#f-date").value, amount: readAmount("f-amount", "kwota"), paid_by: $("#f-paid").value, note: $("#f-name").value });
+  } else {
+    state.repo.setSharedConfig($("#f-me").value, $("#f-partner").value, readShare());
+  }
+  await persist();
+  closeSheet();
+  render();
+  toast("Zapisano.", "good");
+});
+
+const deleteSharedItem = guarded(async (kind, id) => {
+  if (!confirm(kind === "shared" ? "Usunąć ten wspólny wydatek?" : "Usunąć to wyrównanie?")) return;
+  if (kind === "shared") state.repo.deleteShared(id); else state.repo.deleteSettlement(id);
+  await persist();
+  closeSheet();
+  render();
+});
+
+const settleNow = guarded(async () => {
+  const cfg = state.repo.sharedConfig();
+  const balance = sharedSummary([], state.repo.listShared(), state.repo.listSettlements()).balance;
+  const s = settleUp(balance, todayISO());
+  if (!s) return;
+  if (!confirm(`Zapisać wyrównanie: ${s.paid_by === "me" ? cfg.meName : cfg.partnerName} oddaje ${formatPln(s.amount)}?`)) return;
+  state.repo.saveSettlement(s);
+  await persist();
+  render();
+  toast("Rozliczone.", "good");
+});
+
+const markShared = guarded(async (id) => {
+  const t = state.repo.getTransaction(id);
+  state.repo.saveShared(fromTransaction(t, state.repo.sharedConfig().myShare));
+  await persist();
+  closeSheet();
+  render();
+  toast("Dodano do Wspólnych wydatków.", "good");
+});
+
 // ------------------------------------------------------- konta i kredyty
 const MONTHS_LOCATIVE = ["styczniu", "lutym", "marcu", "kwietniu", "maju", "czerwcu", "lipcu",
   "sierpniu", "wrześniu", "październiku", "listopadzie", "grudniu"];
@@ -713,6 +846,9 @@ function openTransaction(id) {
       <label class="check"><input type="checkbox" id="tx-rule"> Zapamiętaj regułę dla podobnych transakcji</label>
       <label class="field" id="rule-box" hidden>Słowo w opisie<input id="tx-keyword" value="${h(keyword)}" autocapitalize="characters"></label>`}
     <label class="field">Notatka<textarea id="tx-note" rows="2">${h(t.note)}</textarea></label>
+    ${t.amount < 0 ? (state.repo.sharedTransactionIds().has(t.id)
+      ? `<p class="sub">✓ Wspólny wydatek – zmienisz go w Więcej → Wspólne wydatki.</p>`
+      : `<button class="btn" data-action="mark-shared" data-id="${t.id}">Wspólny wydatek (z: ${h(state.repo.sharedConfig().partnerName)})</button>`) : ""}
     <div class="row-buttons">
       <button class="btn danger" data-action="tx-delete" data-id="${t.id}">Usuń</button>
       <button class="btn primary" data-action="tx-save" data-id="${t.id}">Zapisz</button>
@@ -942,6 +1078,8 @@ function renderMore() {
         <div class="sub">Raty i rachunki w kalendarzu, przypomnienia o terminach</div></button>
       <button class="cat-row" data-action="go" data-view="cashflow"><div class="cat-line"><span><b>Cashflow</b></span><span class="cat-link">›</span></div>
         <div class="sub">Prognoza salda kont na kolejne miesiące, ostrzeżenie przed debetem</div></button>
+      <button class="cat-row" data-action="go" data-view="shared"><div class="cat-line"><span><b>Wspólne wydatki</b></span><span class="cat-link">›</span></div>
+        <div class="sub">Kto ile zapłacił, kto komu ile oddaje, rozliczenia</div></button>
     </div>
     <h2>Synchronizacja z komputerem</h2>
     <div class="card">
@@ -1226,6 +1364,16 @@ function onClick(event) {
     case "del-loan": deleteWealth("loan", id); break;
     case "del-goal": deleteWealth("goal", id); break;
     case "install": install(); break;
+    case "edit-shared": openShared(id || null); break;
+    case "edit-settlement": openSettlement(id || null); break;
+    case "shared-config": openSharedConfig(); break;
+    case "save-shared": saveSharedItem("shared", id || null); break;
+    case "save-settlement": saveSharedItem("settlement", id || null); break;
+    case "save-shared-config": saveSharedItem("config", null); break;
+    case "del-shared": deleteSharedItem("shared", id); break;
+    case "del-settlement": deleteSharedItem("settlement", id); break;
+    case "settle": settleNow(); break;
+    case "mark-shared": markShared(id); break;
     case "cf-accounts": state.cashflow.start = null; render(); break;
     case "planner-day": state.plannerDay = state.plannerDay === el.dataset.day ? null : el.dataset.day; render(); break;
     case "occ": openOccurrence(id, el.dataset.due); break;

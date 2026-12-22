@@ -266,3 +266,9 @@ table.months tr.current { background: var(--accent-soft); }
 .legend .limit-key { display: inline-block; width: 14px; height: 0; border-radius: 0; border-top: 2px dashed var(--neg); margin-left: 6px; }
 .banner.bad-banner { background: color-mix(in srgb, var(--neg) 14%, var(--card)); }
 .banner.ok-banner { background: var(--accent-soft); }
+
+/* Wspólne wydatki (1.8.0) */
+.balance-card { display: grid; gap: 6px; }
+.balance-card b { font-size: 20px; letter-spacing: -.02em; }
+.tx .right { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+.tx .right small { font-size: 12px; }
