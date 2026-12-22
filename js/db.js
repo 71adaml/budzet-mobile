@@ -73,6 +73,22 @@ CREATE TABLE IF NOT EXISTS loans (
     rate_bp INTEGER NOT NULL DEFAULT 0,
     end_date TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS planned_payments (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    amount INTEGER NOT NULL DEFAULT 0,
+    due_date TEXT NOT NULL,
+    repeat_months INTEGER NOT NULL DEFAULT 1,
+    remind_days INTEGER NOT NULL DEFAULT 1,
+    keyword TEXT NOT NULL DEFAULT '',
+    end_date TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS planned_paid (
+    payment_id INTEGER NOT NULL REFERENCES planned_payments(id) ON DELETE CASCADE,
+    due_date TEXT NOT NULL,
+    paid_on TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (payment_id, due_date)
+);
 CREATE TABLE IF NOT EXISTS goals (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
@@ -576,4 +592,60 @@ export class Repository {
   }
 
   deleteGoal(id) { this.run("DELETE FROM goals WHERE id = ?", [id]); }
+
+  // ------------------------------------------------------ planer płatności
+  listPlanned() {
+    return this.all("SELECT * FROM planned_payments ORDER BY due_date, name COLLATE NOCASE");
+  }
+
+  savePlanned({ id = null, name, amount = 0, due_date, repeat_months = 1, remind_days = 1, keyword = "", end_date = "" }) {
+    name = String(name || "").trim();
+    if (!name) throw new UserError("Podaj nazwę płatności.");
+    if (amount < 0) throw new UserError("Kwota nie może być ujemna.");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(due_date || "")) throw new UserError("Podaj termin płatności.");
+    if (![0, 1, 2, 3, 6, 12].includes(repeat_months)) throw new UserError("Nieobsługiwany cykl płatności.");
+    if (!(remind_days >= 0 && remind_days <= 30)) throw new UserError("Przypomnienie: od 0 do 30 dni przed terminem.");
+    if (end_date && end_date < due_date) throw new UserError("Ostatni termin nie może być przed pierwszym.");
+    const values = [name, amount, due_date, repeat_months, remind_days, String(keyword || "").trim(), end_date || ""];
+    if (id) {
+      this.run(`UPDATE planned_payments SET name = ?, amount = ?, due_date = ?, repeat_months = ?,
+        remind_days = ?, keyword = ?, end_date = ? WHERE id = ?`, [...values, id]);
+      return id;
+    }
+    this.run(`INSERT INTO planned_payments(name, amount, due_date, repeat_months, remind_days, keyword, end_date)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`, values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deletePlanned(id) {
+    this.transaction(() => {
+      this.run("DELETE FROM planned_paid WHERE payment_id = ?", [id]);
+      this.run("DELETE FROM planned_payments WHERE id = ?", [id]);
+    });
+  }
+
+  /** Map "id|termin" -> dzień zapłaty dla terminów odhaczonych ręcznie. */
+  plannedPaid() {
+    const result = new Map();
+    for (const r of this.all("SELECT payment_id, due_date, paid_on FROM planned_paid")) {
+      result.set(`${r.payment_id}|${r.due_date}`, r.paid_on || r.due_date);
+    }
+    return result;
+  }
+
+  setPlannedPaid(paymentId, due, paidOn) {
+    if (paidOn) {
+      this.run("INSERT OR REPLACE INTO planned_paid(payment_id, due_date, paid_on) VALUES (?, ?, ?)", [paymentId, due, paidOn]);
+    } else {
+      this.run("DELETE FROM planned_paid WHERE payment_id = ? AND due_date = ?", [paymentId, due]);
+    }
+  }
+
+  /** Wydatki (bez przelewów własnych) z zakresu dat: {id, date, description, amount > 0}. */
+  expenseRows(start, end) {
+    return this.all(`SELECT t.id, t.date, t.description, -t.amount AS amount
+      FROM transactions t LEFT JOIN categories c ON c.id = t.category_id
+      WHERE t.amount < 0 AND t.date >= ? AND t.date <= ? AND COALESCE(c.is_transfer, 0) = 0
+      ORDER BY t.date, t.id`, [start, end]);
+  }
 }

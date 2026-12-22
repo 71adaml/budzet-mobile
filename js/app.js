@@ -5,6 +5,8 @@ import { parseWithBestProfile, detectProfile } from "./importer.js";
 import { suggestKeyword } from "./categorizer.js";
 import * as store from "./store.js";
 import { monthRows, savingsRate, linePoints } from "./dashboard.js";
+import { plannerOccurrences, upcoming as plannerUpcoming, reminders as plannerReminders, status as occStatus,
+  summarize as plannerSummary, daysBetween, REPEAT_LABELS } from "./planner.js";
 import { wealthSummary, simulate, baseline, monthAfter, monthlyNeeded, AVALANCHE, SNOWBALL } from "./wealth.js";
 import {
   formatPln, monthLabel, monthShortLabel, shiftMonth, currentMonth, monthStart, monthEnd,
@@ -12,7 +14,7 @@ import {
   formatNumber,
 } from "./format.js";
 
-export const APP_VERSION = "1.5.0";
+export const APP_VERSION = "1.6.0";
 
 const state = {
   SQL: null,
@@ -25,6 +27,7 @@ const state = {
   lastImport: null,
   meta: { dirty: false, savedToFileAt: null, openedFile: null },
   plan: { strategy: AVALANCHE, extra: 0 },
+  plannerDay: null,     // wybrany dzień w kalendarzu płatności
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -108,21 +111,34 @@ function guarded(fn) {
 }
 
 // ---------------------------------------------------------------- render
-const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty" };
+const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty", planner: "Kalendarz płatności" };
+const MODULE_VIEWS = ["accounts", "planner"]; // otwierane z Więcej → Moduły
 
 function render() {
-  const withMonth = ["summary", "transactions", "budgets"].includes(state.view);
+  const withMonth = ["summary", "transactions", "budgets", "planner"].includes(state.view);
   $("#title").textContent = TITLES[state.view];
   $("#month-bar").hidden = !withMonth;
   $("#month-label").textContent = monthLabel(state.month);
   $("#sync-dot").hidden = !state.meta.dirty || !state.repo?.transactionCount();
   document.querySelectorAll(".tabbar button").forEach((b) => {
-    b.classList.toggle("active", b.dataset.view === (state.view === "accounts" ? "more" : state.view));
+    b.classList.toggle("active", b.dataset.view === (MODULE_VIEWS.includes(state.view) ? "more" : state.view));
   });
   const view = { summary: renderSummary, transactions: renderTransactions, import: renderImport,
-    budgets: renderBudgets, more: renderMore, accounts: renderAccounts }[state.view];
+    budgets: renderBudgets, more: renderMore, accounts: renderAccounts, planner: renderPlanner }[state.view];
   $("#view").innerHTML = view();
   bindView();
+  updateBadge();
+}
+
+/** Liczba płatności do przypomnienia na ikonie aplikacji (iOS 16.4+ i Android, po instalacji). */
+function updateBadge() {
+  if (!("setAppBadge" in navigator) || !state.repo) return;
+  try {
+    const count = plannerReminders(state.repo, todayISO()).length;
+    (count ? navigator.setAppBadge(count) : navigator.clearAppBadge()).catch(() => {});
+  } catch (exc) {
+    console.warn(exc);
+  }
 }
 
 function categoryOptions(selected, { all = false } = {}) {
@@ -224,6 +240,7 @@ function renderSummary() {
       <div class="stat"><small>${projected !== null ? "Prognoza wydatków" : "Operacje"}</small><b>${projected !== null ? formatPln(projected) : history[history.length - 1].operations}</b></div>
     </div>
     ${wealthTiles()}
+    ${upcomingCard()}
     ${uncategorized ? `<button class="banner" data-action="filter-cat" data-cat="${UNCATEGORIZED}">
       ${uncategorized} ${plural(uncategorized, "transakcja", "transakcje", "transakcji")} bez kategorii – przypisz ›</button>` : ""}
     <h2>Wydatki wg kategorii</h2>
@@ -238,6 +255,155 @@ function renderSummary() {
       <thead><tr><th scope="col">Miesiąc</th><th scope="col">Przychody</th><th scope="col">Wydatki</th><th scope="col">Saldo</th><th scope="col">Oszcz.</th></tr></thead>
       <tbody>${table}</tbody></table></div>`;
 }
+
+// ------------------------------------------------------ planer płatności
+const WEEKDAYS = ["Pn", "Wt", "Śr", "Cz", "Pt", "So", "Nd"];
+const OCC_CLASS = { paid: "pos", overdue: "neg", today: "warn-text", remind: "warn-text", upcoming: "" };
+
+function occStatusText(o, today) {
+  const st = occStatus(o, today);
+  if (st === "paid") return `zapłacone ${displayDate(o.paidOn).slice(0, 5)}${o.auto ? " (z banku)" : ""}`;
+  if (st === "overdue") { const d = daysBetween(o.due, today); return `po terminie (${d} ${d === 1 ? "dzień" : "dni"})`; }
+  if (st === "today") return "dziś";
+  const d = daysBetween(today, o.due);
+  return d === 1 ? "jutro" : `za ${d} dni`;
+}
+
+function upcomingCard() {
+  const today = todayISO();
+  const planned = state.repo.listPlanned().length;
+  if (!planned) {
+    return `<button class="banner soft" data-action="go" data-view="planner">Kalendarz płatności: dodaj raty i rachunki, a przypomnę o terminach ›</button>`;
+  }
+  const soon = plannerUpcoming(state.repo, today);
+  const total = soon.reduce((sum, o) => sum + o.amount, 0);
+  const rows = soon.slice(0, 5).map((o) => `
+    <div class="cat-line up-row"><span><small class="${OCC_CLASS[occStatus(o, today)]}">${occStatus(o, today) === "overdue" ? "po terminie" : displayDate(o.due).slice(0, 5)}</small> ${h(o.name)}</span><b>${formatPln(o.amount)}</b></div>`).join("");
+  return `<button class="card list up-card" data-action="go" data-view="planner" aria-label="Kalendarz płatności">
+      <div class="cat-line"><span><b>Do zapłaty w 7 dni</b></span><b class="${total ? "warn-text" : ""}">${formatPln(total)}</b></div>
+      ${rows || `<div class="sub">Nic do zapłaty w najbliższym tygodniu.</div>`}
+      ${soon.length > 5 ? `<div class="sub">… i jeszcze ${soon.length - 5}</div>` : ""}
+    </button>`;
+}
+
+function renderPlanner() {
+  const repo = state.repo;
+  const today = todayISO();
+  const start = monthStart(state.month);
+  const end = monthEnd(state.month);
+  if (state.plannerDay && (state.plannerDay < start || state.plannerDay > end)) state.plannerDay = null;
+  const items = plannerOccurrences(repo, start, end);
+  const soon = plannerUpcoming(repo, today);
+  const remind = plannerReminders(repo, today);
+  const s = plannerSummary(items, soon, today);
+  const count = (n) => `${n} ${n === 1 ? "płatność" : "płatności"}`;
+
+  const byDay = new Map();
+  for (const o of items) byDay.set(o.due, [...(byDay.get(o.due) || []), o]);
+  const first = new Date(`${start}T00:00:00`);
+  const offset = (first.getDay() + 6) % 7;
+  const days = daysInMonth(state.month);
+  let cells = WEEKDAYS.map((d) => `<div class="cal-head">${d}</div>`).join("") + "<div></div>".repeat(offset);
+  for (let d = 1; d <= days; d += 1) {
+    const iso = `${state.month}-${String(d).padStart(2, "0")}`;
+    const list = byDay.get(iso) || [];
+    const dots = list.slice(0, 3).map((o) => `<i class="dot ${occStatus(o, today)}"></i>`).join("");
+    cells += `<button class="cal-day${iso === today ? " today" : ""}${iso === state.plannerDay ? " sel" : ""}${list.length ? " has" : ""}"
+      data-action="planner-day" data-day="${iso}" aria-label="${d}: ${list.length} płatności"><span>${d}</span><span class="dots">${dots}</span></button>`;
+  }
+
+  const shown = state.plannerDay ? items.filter((o) => o.due === state.plannerDay) : items;
+  let list = "";
+  let day = null;
+  for (const o of shown) {
+    if (o.due !== day) {
+      day = o.due;
+      const diff = daysBetween(today, day);
+      const prefix = diff === 0 ? "Dziś, " : diff === 1 ? "Jutro, " : "";
+      list += `<div class="day">${prefix}${dayHeader(day)}</div>`;
+    }
+    const st = occStatus(o, today);
+    list += `<button class="tx" data-action="occ" data-id="${o.paymentId}" data-due="${o.due}">
+      <div class="tx-main"><div class="desc">${st === "paid" ? "✓ " : ""}${h(o.name)}</div>
+        <div class="meta"><span class="chip">${h(o.repeatLabel)}</span><span class="note-ico ${OCC_CLASS[st]}">${occStatusText(o, today)}</span></div></div>
+      <b class="${st === "paid" ? "pos" : ""}">${formatPln(o.amount)}</b></button>`;
+  }
+
+  return `
+    ${remind.length ? `<div class="banner static">🔔 ${remind.slice(0, 3).map((o) => `<b>${h(o.name)}</b> ${formatPln(o.amount)} – ${occStatusText(o, today)}`).join("; ")}${remind.length > 3 ? ` i jeszcze ${remind.length - 3}` : ""}</div>` : ""}
+    <div class="stats two">
+      <div class="stat"><small>Do zapłaty w 7 dni</small><b class="${s.dueSoon ? "warn-text" : ""}">${formatPln(s.dueSoon)}</b><small>${count(s.dueSoonCount)}</small></div>
+      <div class="stat"><small>Po terminie</small><b class="${s.overdueCount ? "neg" : ""}">${formatPln(s.overdue)}</b><small>${count(s.overdueCount)}</small></div>
+      <div class="stat"><small>Zostało w miesiącu</small><b>${formatPln(s.left)}</b><small>${count(s.leftCount)}</small></div>
+      <div class="stat"><small>Zapłacone</small><b class="${s.paid ? "pos" : ""}">${formatPln(s.paid)}</b><small>${s.paidCount} z ${s.totalCount}</small></div>
+    </div>
+    <div class="card cal">${cells}</div>
+    <div class="legend"><i class="dot paid"></i>zapłacone <i class="dot remind"></i>wkrótce <i class="dot overdue"></i>po terminie <i class="dot upcoming"></i>później</div>
+    <h2>${state.plannerDay ? `${h(dayHeader(state.plannerDay))} · <button class="link" data-action="planner-day" data-day="${state.plannerDay}">cały miesiąc</button>` : "Płatności w miesiącu"}</h2>
+    <div class="card list">${list || `<div class="empty small">${repo.listPlanned().length ? "Brak płatności w tym okresie." : "Dodaj ratę, czynsz albo polisę – przypomnę o terminie."}</div>`}</div>
+    <button class="btn primary" data-action="edit-planned">+ Płatność</button>
+    <p class="sub center">Płatność z „opisem w banku” odhaczy się sama po imporcie wyciągu. Stałe opłaty wykryte w programie na komputerze dodasz tam przyciskiem „Dodaj ze stałych opłat” – ta sama baza.</p>`;
+}
+
+function openOccurrence(paymentId, due) {
+  const today = todayISO();
+  const o = plannerOccurrences(state.repo, due, due).find((x) => x.paymentId === paymentId);
+  if (!o) return;
+  const st = occStatus(o, today);
+  const action = st === "paid"
+    ? (o.auto ? `<p class="sub">Odhaczone na podstawie transakcji z banku z ${displayDate(o.paidOn)}.</p>`
+      : `<button class="btn" data-action="unpaid" data-id="${paymentId}" data-due="${due}">Cofnij „zapłacone”</button>`)
+    : `<button class="btn primary" data-action="paid" data-id="${paymentId}" data-due="${due}">✓ Oznacz jako zapłacone</button>`;
+  openSheet(o.name, `
+    <div class="note"><b>${formatPln(o.amount)}</b> · termin ${displayDate(o.due)} · ${h(o.repeatLabel)}<br>
+      <span class="${OCC_CLASS[st]}">${occStatusText(o, today)}</span></div>
+    ${action}
+    <button class="btn" data-action="edit-planned" data-id="${paymentId}">Edytuj płatność</button>`);
+}
+
+function openPlanned(id) {
+  const p = (id && state.repo.listPlanned().find((x) => x.id === id))
+    || { name: "", amount: 0, due_date: state.plannerDay || todayISO(), repeat_months: 1, remind_days: 1, keyword: "", end_date: "" };
+  openSheet(id ? "Płatność" : "Nowa płatność", `
+    <label class="field">Nazwa<input id="f-name" value="${h(p.name)}" placeholder="np. Rata hipoteki, Czynsz, OC"></label>
+    ${amountField("f-amount", "Kwota (zł)", p.amount)}
+    <label class="field">Termin (pierwszy)<input id="f-date" type="date" value="${h(p.due_date)}"></label>
+    <label class="field">Powtarzanie<select id="f-repeat">${Object.entries(REPEAT_LABELS).map(([k, v]) =>
+      `<option value="${k}" ${Number(k) === p.repeat_months ? "selected" : ""}>${v[0].toUpperCase() + v.slice(1)}</option>`).join("")}</select></label>
+    <label class="field">Przypomnij (dni przed terminem)<input id="f-remind" type="number" inputmode="numeric" min="0" max="30" value="${p.remind_days}"></label>
+    <label class="field">Opis w banku (opcjonalnie)<input id="f-keyword" value="${h(p.keyword)}" placeholder="np. HIPOTEKA"></label>
+    <p class="sub">Gdy po imporcie pojawi się wydatek z tymi słowami w pobliżu terminu, płatność odhaczy się sama.</p>
+    <label class="field">Ostatni termin (opcjonalnie)<input id="f-end" type="date" value="${h(p.end_date)}"></label>
+    ${sheetButtons("planned", id)}`);
+}
+
+const savePlanned = guarded(async (id) => {
+  const remind = Number($("#f-remind").value);
+  if (!Number.isInteger(remind)) throw new UserError("Podaj liczbę dni przypomnienia.");
+  state.repo.savePlanned({ id, name: $("#f-name").value, amount: readAmount("f-amount", "kwota"),
+    due_date: $("#f-date").value, repeat_months: Number($("#f-repeat").value), remind_days: remind,
+    keyword: $("#f-keyword").value, end_date: $("#f-end").value });
+  await persist();
+  closeSheet();
+  render();
+  toast("Zapisano.", "good");
+});
+
+const deletePlanned = guarded(async (id) => {
+  if (!confirm("Usunąć tę płatność z planera (wszystkie terminy)?")) return;
+  state.repo.deletePlanned(id);
+  await persist();
+  closeSheet();
+  render();
+});
+
+const setPaid = guarded(async (id, due, paid) => {
+  state.repo.setPlannedPaid(id, due, paid ? todayISO() : null);
+  await persist();
+  closeSheet();
+  render();
+  if (paid) toast("Oznaczono jako zapłacone.", "good");
+});
 
 // ------------------------------------------------------- konta i kredyty
 const MONTHS_LOCATIVE = ["styczniu", "lutym", "marcu", "kwietniu", "maju", "czerwcu", "lipcu",
@@ -695,6 +861,8 @@ function renderMore() {
     <div class="card list">
       <button class="cat-row" data-action="go" data-view="accounts"><div class="cat-line"><span><b>Konta i kredyty</b></span><span class="cat-link">›</span></div>
         <div class="sub">Wartość netto, plan spłaty długów, cele oszczędnościowe</div></button>
+      <button class="cat-row" data-action="go" data-view="planner"><div class="cat-line"><span><b>Kalendarz płatności</b></span><span class="cat-link">›</span></div>
+        <div class="sub">Raty i rachunki w kalendarzu, przypomnienia o terminach</div></button>
     </div>
     <h2>Synchronizacja z komputerem</h2>
     <div class="card">
@@ -956,6 +1124,13 @@ function onClick(event) {
     case "del-loan": deleteWealth("loan", id); break;
     case "del-goal": deleteWealth("goal", id); break;
     case "install": install(); break;
+    case "planner-day": state.plannerDay = state.plannerDay === el.dataset.day ? null : el.dataset.day; render(); break;
+    case "occ": openOccurrence(id, el.dataset.due); break;
+    case "edit-planned": openPlanned(id || null); break;
+    case "save-planned": savePlanned(id || null); break;
+    case "del-planned": deletePlanned(id); break;
+    case "paid": setPaid(id, el.dataset.due, true); break;
+    case "unpaid": setPaid(id, el.dataset.due, false); break;
     default: break;
   }
 }
