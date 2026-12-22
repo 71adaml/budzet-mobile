@@ -281,3 +281,11 @@ table.months tr.current { background: var(--accent-soft); }
 .btn.wide { width: 100%; margin-bottom: 10px; }
 .media-chart { height: 140px; }
 .media-chart .bars span { width: 60%; }
+.meter-chip.small { min-width: 0; }
+.vehicle-chart .col { justify-content: flex-end; }
+.vehicle-chart .stack { width: 60%; display: flex; flex-direction: column-reverse; border-radius: 3px 3px 0 0; overflow: hidden; min-height: 1px; margin-top: auto; }
+.k-fuel { background: var(--accent); }
+.k-service { background: var(--exp-bar); }
+.k-ins { background: #6366f1; }
+.k-other { background: #94a3b8; }
+.chip.k-fuel-chip, .chip.k-service-chip, .chip.k-ins-chip, .chip.k-other-chip { background: var(--chip); }

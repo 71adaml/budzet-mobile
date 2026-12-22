@@ -9,6 +9,8 @@ import { plannerOccurrences, upcoming as plannerUpcoming, reminders as plannerRe
   summarize as plannerSummary, daysBetween, REPEAT_LABELS } from "./planner.js";
 import { forecast as cashflowForecast, DEFAULT_HORIZON, DEFAULT_THRESHOLD } from "./cashflow.js";
 import { METER_KINDS, mediaStats } from "./media.js";
+import { VEHICLE_KINDS, COST_KINDS, DEADLINE_REPEATS, vehicleSummary, candidates, fromTransaction as vehicleFromTransaction,
+  describe, markDone, addToPlanner } from "./vehicles.js";
 import { summarize as sharedSummary, balanceText, settleUp, fromTransaction, expenseBalance } from "./shared.js";
 import { wealthSummary, simulate, baseline, monthAfter, monthlyNeeded, AVALANCHE, SNOWBALL } from "./wealth.js";
 import {
@@ -17,7 +19,7 @@ import {
   formatNumber,
 } from "./format.js";
 
-export const APP_VERSION = "1.9.0";
+export const APP_VERSION = "1.10.0";
 
 const state = {
   SQL: null,
@@ -32,6 +34,7 @@ const state = {
   plan: { strategy: AVALANCHE, extra: 0 },
   plannerDay: null,     // wybrany dzień w kalendarzu płatności
   meterId: null,        // wybrany licznik w Mediach
+  vehicleId: null,      // wybrany pojazd (null = wszystkie)
   cashflow: {           // próg i horyzont zapamiętane w telefonie, saldo wpisane ręcznie – do zamknięcia
     start: null,
     horizon: Number(localStorage.getItem("cashflow.horizon")) || DEFAULT_HORIZON,
@@ -120,8 +123,8 @@ function guarded(fn) {
 }
 
 // ---------------------------------------------------------------- render
-const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty", planner: "Kalendarz płatności", cashflow: "Cashflow", shared: "Wspólne wydatki", media: "Media" };
-const MODULE_VIEWS = ["accounts", "planner", "cashflow", "shared", "media"]; // otwierane z Więcej → Moduły
+const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty", planner: "Kalendarz płatności", cashflow: "Cashflow", shared: "Wspólne wydatki", media: "Media", vehicles: "Pojazdy" };
+const MODULE_VIEWS = ["accounts", "planner", "cashflow", "shared", "media", "vehicles"]; // otwierane z Więcej → Moduły
 
 function render() {
   const withMonth = ["summary", "transactions", "budgets", "planner", "shared"].includes(state.view);
@@ -133,7 +136,7 @@ function render() {
     b.classList.toggle("active", b.dataset.view === (MODULE_VIEWS.includes(state.view) ? "more" : state.view));
   });
   const view = { summary: renderSummary, transactions: renderTransactions, import: renderImport,
-    budgets: renderBudgets, more: renderMore, accounts: renderAccounts, planner: renderPlanner, cashflow: renderCashflow, shared: renderShared, media: renderMedia }[state.view];
+    budgets: renderBudgets, more: renderMore, accounts: renderAccounts, planner: renderPlanner, cashflow: renderCashflow, shared: renderShared, media: renderMedia, vehicles: renderVehicles }[state.view];
   $("#view").innerHTML = view();
   bindView();
   updateBadge();
@@ -143,7 +146,7 @@ function render() {
 function updateBadge() {
   if (!("setAppBadge" in navigator) || !state.repo) return;
   try {
-    const count = plannerReminders(state.repo, todayISO()).length;
+    const count = plannerReminders(state.repo, todayISO()).length + vehicleSummary(state.repo, todayISO()).alerts.length;
     (count ? navigator.setAppBadge(count) : navigator.clearAppBadge()).catch(() => {});
   } catch (exc) {
     console.warn(exc);
@@ -732,6 +735,211 @@ const deleteMediaItem = guarded(async (kind, id) => {
   render();
 });
 
+// ---------------------------------------------------------------- pojazdy
+const DEADLINE_PRESETS = ["OC", "AC", "Przegląd techniczny", "Wymiana oleju i filtrów", "Wymiana opon", "Rozrząd"];
+const KIND_CLASS = { fuel: "k-fuel", service: "k-service", insurance: "k-ins", other: "k-other" };
+const kmText = (n) => (n === null || n === undefined ? "—" : `${n.toLocaleString("pl-PL").replace(/\u00a0/g, " ")} km`);
+const vehicleName = (id) => state.repo.listVehicles().find((v) => v.id === id)?.name || "";
+
+function vehiclesChart(sum) {
+  const top = Math.max(...sum.months.map((m) => m.total)) || 1;
+  const cols = sum.months.map((m) => `<div class="col"><div class="stack" style="height:${(m.total / top) * 100}%">
+      ${Object.keys(COST_KINDS).filter((k) => m.byKind[k]).map((k) => `<span class="${KIND_CLASS[k]}" style="flex:${m.byKind[k]}"></span>`).join("")}</div>
+      <small>${MONTHS_SHORT[Number(m.month.slice(5)) - 1]}</small></div>`).join("");
+  const used = Object.keys(COST_KINDS).filter((k) => sum.months.some((m) => m.byKind[k]));
+  return `<div class="chart vehicle-chart">${cols}</div>
+    <div class="legend">${used.map((k) => `<span class="${KIND_CLASS[k]}"></span>${COST_KINDS[k]}`).join(" ")}</div>`;
+}
+
+function renderVehicles() {
+  const repo = state.repo;
+  const vehicles = repo.listVehicles();
+  if (!vehicles.length) {
+    return `<div class="card empty"><p>Dodaj pojazd, a potem tankowania, serwis i terminy: OC, przegląd, wymianę oleju.
+      Aplikacja przypomni o terminach i policzy spalanie oraz koszt na km.</p>
+      <button class="btn primary" data-action="edit-vehicle">+ Pojazd</button></div>`;
+  }
+  if (state.vehicleId && !vehicles.some((v) => v.id === state.vehicleId)) state.vehicleId = null;
+  if (vehicles.length === 1) state.vehicleId = null;
+  const today = todayISO();
+  const sum = vehicleSummary(repo, today, state.vehicleId);
+  const cand = candidates(repo, today).length;
+  const chips = vehicles.length > 1 ? `<div class="meter-chips">
+      <button class="meter-chip small ${state.vehicleId === null ? "active" : ""}" data-action="pick-vehicle" data-id="0"><b>Wszystkie</b></button>
+      ${vehicles.map((v) => `<button class="meter-chip small ${v.id === state.vehicleId ? "active" : ""}" data-action="pick-vehicle" data-id="${v.id}">
+        <small>${VEHICLE_KINDS[v.kind] || "Inny"}</small><b>${h(v.name)}</b></button>`).join("")}</div>` : "";
+  const deadlines = sum.deadlines.map((d) => {
+    const when = [d.deadline.due_date ? displayDate(d.deadline.due_date) : "", d.deadline.due_km !== null ? kmText(d.deadline.due_km) : ""].filter(Boolean).join(" / ");
+    const cls = d.state === "overdue" ? "neg" : d.state === "soon" ? "warn-text" : "muted";
+    return `<button class="tx" data-action="deadline" data-id="${d.deadline.id}"><div class="tx-main">
+      <div class="desc">${d.needsAttention ? `<b class="${cls}">! </b>` : ""}${h(d.deadline.name)}${d.deadline.planned_id ? ` <span class="chip">w kalendarzu</span>` : ""}</div>
+      <div class="meta">${vehicles.length > 1 && !state.vehicleId ? `<span class="chip">${h(d.vehicle.name)}</span>` : ""}<span class="note-ico">${h(when)}</span></div></div>
+      <div class="right"><small class="${cls}">${h(describe(d))}</small></div></button>`;
+  }).join("");
+  const costs = repo.listVehicleCosts(state.vehicleId).reverse().slice(0, 20).map((c) => `
+    <button class="tx" data-action="edit-vcost" data-id="${c.id}"><div class="tx-main"><div class="desc">${h(c.note || COST_KINDS[c.kind])}</div>
+      <div class="meta"><span class="chip">${displayDate(c.date).slice(0, 5)}</span><span class="chip ${KIND_CLASS[c.kind]}-chip">${COST_KINDS[c.kind]}</span>
+      ${c.odometer !== null ? `<span class="note-ico">${kmText(c.odometer)}</span>` : ""}${c.liters_x100 ? `<span class="note-ico">${fmtValue(c.liters_x100 / 100, 2)} l</span>` : ""}</div></div>
+      <div class="right"><b>${formatPln(c.amount)}</b>${vehicles.length > 1 && !state.vehicleId ? `<small class="muted">${h(vehicleName(c.vehicle_id))}</small>` : ""}</div></button>`).join("");
+  const alertBanner = sum.alerts.length
+    ? `<div class="banner static bad-banner">! ${sum.alerts.map((a) => `<b>${h(a.deadline.name)}</b> (${h(a.vehicle.name)}): ${h(describe(a))}`).join("<br>! ")}</div>` : "";
+  return `
+    ${chips}
+    ${alertBanner}
+    <div class="row-buttons"><button class="btn primary" data-action="add-vcost" data-kind="fuel">Tankowanie</button>
+      <button class="btn" data-action="add-vcost" data-kind="service">Serwis</button>
+      ${cand ? `<button class="btn" data-action="fuel-bank">Z banku (${cand})</button>` : ""}</div>
+    <div class="stats two">
+      <div class="stat"><small>Koszt w 12 mies.</small><b>${formatPln(sum.cost12m)}</b><small>średnio ${formatPln(Math.round(sum.cost12m / 12))}/mies.</small></div>
+      <div class="stat"><small>Koszt na km</small><b>${sum.costPerKm !== null ? formatPln(sum.costPerKm) : "—"}</b><small>${sum.costPerKm !== null ? `paliwo i serwis · ${kmText(sum.km12m)}` : "wpisuj przebieg"}</small></div>
+      <div class="stat"><small>Średnie spalanie</small><b>${sum.consumption !== null ? `${fmtValue(sum.consumption, 1)} l/100` : "—"}</b><small>${sum.consumption !== null ? "z tankowań do pełna" : "2 tankowania z litrami"}</small></div>
+      <div class="stat"><small>Alerty</small><b class="${sum.alerts.length ? "warn-text" : "pos"}">${sum.alerts.length}</b><small>30 dni / 1000 km</small></div>
+    </div>
+    <h2>Koszty – 12 miesięcy</h2>
+    <div class="card">${vehiclesChart(sum)}</div>
+    <h2>Alerty i terminy</h2>
+    <div class="card list">${deadlines || `<div class="empty small">Brak terminów. Dodaj OC, przegląd albo wymianę oleju.</div>`}</div>
+    <button class="btn" data-action="edit-deadline">+ Termin</button>
+    <h2>Koszty</h2>
+    <div class="card list">${costs || `<div class="empty small">Brak kosztów.</div>`}</div>
+    <div class="row-buttons"><button class="btn" data-action="edit-vehicle">+ Pojazd</button>
+      ${state.vehicleId || vehicles.length === 1 ? `<button class="btn" data-action="edit-vehicle" data-id="${state.vehicleId || vehicles[0].id}">Edytuj pojazd</button>` : ""}</div>`;
+}
+
+function vehicleOptions(selected) {
+  return state.repo.listVehicles().map((v) => `<option value="${v.id}" ${v.id === selected ? "selected" : ""}>${h(v.name)}</option>`).join("");
+}
+const defaultVehicle = () => state.vehicleId || state.repo.listVehicles()[0]?.id;
+const kmInput = (id, label, value) => `<label class="field">${label}<input id="${id}" type="number" inputmode="numeric" min="0" value="${value ?? ""}" placeholder="km"></label>`;
+const readKm = (id) => {
+  const text = $(`#${id}`).value.trim();
+  if (!text) return null;
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 0) throw new UserError("Przebieg podaj w pełnych kilometrach.");
+  return n;
+};
+
+function openVehicle(id) {
+  const v = (id && state.repo.listVehicles().find((x) => x.id === id)) || { name: "", kind: "car", plate: "", odometer: 0 };
+  const kinds = Object.entries(VEHICLE_KINDS).map(([k, label]) => `<option value="${k}" ${k === v.kind ? "selected" : ""}>${label}</option>`).join("");
+  openSheet(id ? "Pojazd" : "Nowy pojazd", `
+    <label class="field">Nazwa<input id="f-name" value="${h(v.name)}" placeholder="np. Skoda Octavia"></label>
+    <label class="field">Rodzaj<select id="f-kind">${kinds}</select></label>
+    <label class="field">Rejestracja<input id="f-plate" value="${h(v.plate)}"></label>
+    ${kmInput("f-km", "Aktualny przebieg (km)", v.odometer || "")}
+    ${sheetButtons("vehicle", id)}`);
+}
+
+function openVehicleCost(id, kind = "fuel") {
+  const c = (id && state.repo.listVehicleCosts().find((x) => x.id === id))
+    || { vehicle_id: defaultVehicle(), date: todayISO(), kind, amount: 0, odometer: null, liters_x100: null, note: "", transaction_id: null };
+  const kinds = Object.entries(COST_KINDS).map(([k, label]) => `<option value="${k}" ${k === c.kind ? "selected" : ""}>${label}</option>`).join("");
+  openSheet(id ? "Koszt pojazdu" : kind === "fuel" ? "Tankowanie" : "Serwis", `
+    <label class="field">Pojazd<select id="f-vehicle">${vehicleOptions(c.vehicle_id)}</select></label>
+    <label class="field">Data<input id="f-date" type="date" value="${h(c.date)}"></label>
+    <label class="field">Rodzaj<select id="f-kind">${kinds}</select></label>
+    ${amountField("f-amount", "Kwota (zł)", c.amount)}
+    ${kmInput("f-km", "Przebieg (km)", c.odometer)}
+    <label class="field">Litry<input id="f-liters" inputmode="decimal" value="${c.liters_x100 ? String(c.liters_x100 / 100).replace(".", ",") : ""}" placeholder="przy tankowaniu"></label>
+    <label class="field">Opis<input id="f-name" value="${h(c.note)}" placeholder="np. Orlen, wymiana klocków"></label>
+    <input type="hidden" id="f-tx" value="${c.transaction_id ?? ""}">
+    <p class="sub">Przebieg i litry przy tankowaniach do pełna pozwalają policzyć spalanie i koszt na km.</p>
+    ${sheetButtons("vcost", id)}`);
+}
+
+function openDeadline(id) {
+  const d = (id && state.repo.listDeadlines().find((x) => x.id === id))
+    || { vehicle_id: defaultVehicle(), name: "", due_date: todayISO(), due_km: null, repeat_months: 12, repeat_km: 0, amount: 0, planned_id: null };
+  const repeats = Object.entries(DEADLINE_REPEATS).map(([k, label]) => `<option value="${k}" ${Number(k) === d.repeat_months ? "selected" : ""}>${label}</option>`).join("");
+  openSheet(id ? "Termin" : "Nowy termin", `
+    <label class="field">Pojazd<select id="f-vehicle">${vehicleOptions(d.vehicle_id)}</select></label>
+    <label class="field">Co<input id="f-name" list="deadline-presets" value="${h(d.name)}" placeholder="np. OC, Przegląd techniczny">
+      <datalist id="deadline-presets">${DEADLINE_PRESETS.map((p) => `<option value="${p}">`).join("")}</datalist></label>
+    <label class="field">Data (opcjonalnie)<input id="f-date" type="date" value="${h(d.due_date)}"></label>
+    ${kmInput("f-km", "Przy przebiegu (opcjonalnie)", d.due_km)}
+    <label class="field">Powtarzaj<select id="f-repeat">${repeats}</select></label>
+    ${kmInput("f-rkm", "albo co (km)", d.repeat_km || "")}
+    ${amountField("f-amount", "Przewidywany koszt (zł)", d.amount)}
+    <input type="hidden" id="f-planned" value="${d.planned_id ?? ""}">
+    <p class="sub">Przypomnę 30 dni albo 1000 km wcześniej.</p>
+    ${sheetButtons("deadline", id)}`);
+}
+
+function openDeadlineActions(id) {
+  const s = vehicleSummary(state.repo, todayISO()).deadlines.find((x) => x.deadline.id === id);
+  if (!s) return;
+  const d = s.deadline;
+  openSheet(d.name, `
+    <p class="sub">${h(s.vehicle.name)} · ${h([d.due_date ? displayDate(d.due_date) : "", d.due_km !== null ? kmText(d.due_km) : ""].filter(Boolean).join(" / "))}<br>${h(describe(s))}
+      ${d.amount ? `<br>Przewidywany koszt: ${formatPln(d.amount)}` : ""}</p>
+    <div class="row-buttons"><button class="btn primary" data-action="deadline-done" data-id="${id}">Zrobione</button>
+      ${d.due_date && !d.planned_id ? `<button class="btn" data-action="deadline-planner" data-id="${id}">Do kalendarza płatności</button>` : ""}
+      <button class="btn" data-action="edit-deadline" data-id="${id}">Edytuj</button></div>`);
+}
+
+function openFuelCandidates() {
+  const list = candidates(state.repo, todayISO());
+  openSheet("Tankowania z banku", `
+    <p class="sub">Wydatki na stacjach paliw z ostatnich 90 dni, jeszcze nieprzypisane do pojazdu.</p>
+    <label class="field">Pojazd<select id="f-vehicle">${vehicleOptions(defaultVehicle())}</select></label>
+    <div class="card list">${list.map((t) => `<label class="check tx static"><input type="checkbox" class="fuel-pick" value="${t.id}" checked>
+      <span class="tx-main">${displayDate(t.date).slice(0, 5)} ${h(t.description)}</span><b>${formatPln(t.amount)}</b></label>`).join("")}</div>
+    <div class="row-buttons"><button class="btn primary" data-action="save-fuel-bank">Dodaj zaznaczone</button></div>`);
+}
+
+const saveVehicleItem = guarded(async (kind, id) => {
+  const repo = state.repo;
+  if (kind === "vehicle") {
+    const vid = repo.saveVehicle({ id, name: $("#f-name").value, kind: $("#f-kind").value, plate: $("#f-plate").value, odometer: readKm("f-km") || 0 });
+    if (!id && repo.listVehicles().length > 1) state.vehicleId = vid;
+  } else if (kind === "vcost") {
+    const ckind = $("#f-kind").value;
+    const liters = ckind === "fuel" && $("#f-liters").value.trim() ? parseDecimal($("#f-liters").value, 2, "litry") : null;
+    repo.saveVehicleCost({ id, vehicle_id: Number($("#f-vehicle").value), date: $("#f-date").value, kind: ckind,
+      amount: readAmount("f-amount", "kwota"), odometer: readKm("f-km"), liters_x100: liters, note: $("#f-name").value,
+      transaction_id: $("#f-tx").value ? Number($("#f-tx").value) : null });
+  } else if (kind === "deadline") {
+    repo.saveDeadline({ id, vehicle_id: Number($("#f-vehicle").value), name: $("#f-name").value, due_date: $("#f-date").value,
+      due_km: readKm("f-km"), repeat_months: Number($("#f-repeat").value), repeat_km: readKm("f-rkm") || 0,
+      amount: readAmount("f-amount", "koszt"), planned_id: $("#f-planned").value ? Number($("#f-planned").value) : null });
+  } else if (kind === "fuel-bank") {
+    const vid = Number($("#f-vehicle").value);
+    const picked = new Set([...document.querySelectorAll(".fuel-pick:checked")].map((x) => Number(x.value)));
+    const list = candidates(repo, todayISO()).filter((t) => picked.has(t.id));
+    repo.transaction(() => list.forEach((t) => repo.saveVehicleCost(vehicleFromTransaction(t, vid))));
+  }
+  await persist();
+  closeSheet();
+  render();
+  toast("Zapisano.", "good");
+});
+
+const deleteVehicleItem = guarded(async (kind, id) => {
+  const msg = { vehicle: "Usunąć pojazd razem z kosztami i terminami?", vcost: "Usunąć ten koszt?", deadline: "Usunąć ten termin?" }[kind];
+  if (!confirm(msg)) return;
+  if (kind === "vehicle") { state.repo.deleteVehicle(id); state.vehicleId = null; }
+  else if (kind === "vcost") state.repo.deleteVehicleCost(id);
+  else state.repo.deleteDeadline(id);
+  await persist();
+  closeSheet();
+  render();
+});
+
+const deadlineAction = guarded(async (action, id) => {
+  const d = state.repo.listDeadlines().find((x) => x.id === id);
+  if (!d) return;
+  if (action === "done") {
+    const next = markDone(state.repo, d);
+    toast(next ? "Zrobione – ustawiono następny termin." : "Zrobione.", "good");
+  } else {
+    addToPlanner(state.repo, d);
+    toast("Dodano do Kalendarza płatności.", "good");
+  }
+  await persist();
+  closeSheet();
+  render();
+});
+
 // ------------------------------------------------------- konta i kredyty
 const MONTHS_LOCATIVE = ["styczniu", "lutym", "marcu", "kwietniu", "maju", "czerwcu", "lipcu",
   "sierpniu", "wrześniu", "październiku", "listopadzie", "grudniu"];
@@ -1202,6 +1410,8 @@ function renderMore() {
     <div class="card list">
       <button class="cat-row" data-action="go" data-view="media"><div class="cat-line"><span><b>Media</b></span><span class="cat-link">›</span></div>
         <div class="sub">Odczyty liczników prądu, gazu i wody, zużycie i koszt</div></button>
+      <button class="cat-row" data-action="go" data-view="vehicles"><div class="cat-line"><span><b>Pojazdy</b></span><span class="cat-link">›</span></div>
+        <div class="sub">Tankowania, serwis, spalanie, terminy OC i przeglądu</div></button>
     </div>
     <h2>Synchronizacja z komputerem</h2>
     <div class="card">
@@ -1487,6 +1697,22 @@ function onClick(event) {
     case "del-goal": deleteWealth("goal", id); break;
     case "install": install(); break;
     case "edit-shared": openShared(id || null); break;
+    case "pick-vehicle": state.vehicleId = id || null; render(); break;
+    case "edit-vehicle": openVehicle(id || null); break;
+    case "add-vcost": openVehicleCost(null, el.dataset.kind); break;
+    case "edit-vcost": openVehicleCost(id); break;
+    case "edit-deadline": openDeadline(id || null); break;
+    case "deadline": openDeadlineActions(id); break;
+    case "deadline-done": deadlineAction("done", id); break;
+    case "deadline-planner": deadlineAction("planner", id); break;
+    case "fuel-bank": openFuelCandidates(); break;
+    case "save-vehicle": saveVehicleItem("vehicle", id || null); break;
+    case "save-vcost": saveVehicleItem("vcost", id || null); break;
+    case "save-deadline": saveVehicleItem("deadline", id || null); break;
+    case "save-fuel-bank": saveVehicleItem("fuel-bank", null); break;
+    case "del-vehicle": deleteVehicleItem("vehicle", id); break;
+    case "del-vcost": deleteVehicleItem("vcost", id); break;
+    case "del-deadline": deleteVehicleItem("deadline", id); break;
     case "pick-meter": state.meterId = id; render(); break;
     case "edit-meter": openMeter(id || null); break;
     case "edit-reading": openReading(id || null); break;

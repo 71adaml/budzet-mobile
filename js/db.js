@@ -132,6 +132,35 @@ CREATE TABLE IF NOT EXISTS meter_readings (
     value_milli INTEGER NOT NULL,
     UNIQUE (meter_id, date)
 );
+CREATE TABLE IF NOT EXISTS vehicles (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'car',
+    plate TEXT NOT NULL DEFAULT '',
+    odometer INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS vehicle_costs (
+    id INTEGER PRIMARY KEY,
+    vehicle_id INTEGER NOT NULL REFERENCES vehicles(id) ON DELETE CASCADE,
+    date TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'fuel',
+    amount INTEGER NOT NULL,
+    odometer INTEGER,
+    liters_x100 INTEGER,
+    note TEXT NOT NULL DEFAULT '',
+    transaction_id INTEGER UNIQUE REFERENCES transactions(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS vehicle_deadlines (
+    id INTEGER PRIMARY KEY,
+    vehicle_id INTEGER NOT NULL REFERENCES vehicles(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    due_date TEXT NOT NULL DEFAULT '',
+    due_km INTEGER,
+    repeat_months INTEGER NOT NULL DEFAULT 0,
+    repeat_km INTEGER NOT NULL DEFAULT 0,
+    amount INTEGER NOT NULL DEFAULT 0,
+    planned_id INTEGER
+);
 -- Pozycje do sum: transakcje niepodzielone oraz części transakcji podzielonych.
 CREATE VIEW IF NOT EXISTS entries AS
     SELECT t.id AS tx_id, t.date, t.amount, t.category_id
@@ -805,4 +834,80 @@ export class Repository {
   }
 
   deleteReading(id) { this.run("DELETE FROM meter_readings WHERE id = ?", [id]); }
+
+  // ---------------------------------------------------------------- pojazdy
+  listVehicles() { return this.all("SELECT * FROM vehicles ORDER BY id"); }
+
+  saveVehicle({ id = null, name, kind = "car", plate = "", odometer = 0 }) {
+    name = String(name || "").trim();
+    if (!name) throw new UserError("Podaj nazwę pojazdu.");
+    if (!(odometer >= 0)) throw new UserError("Przebieg nie może być ujemny.");
+    const values = [name, kind, String(plate || "").trim().toUpperCase(), Math.round(odometer)];
+    if (id) {
+      this.run("UPDATE vehicles SET name = ?, kind = ?, plate = ?, odometer = ? WHERE id = ?", [...values, id]);
+      return id;
+    }
+    this.run("INSERT INTO vehicles(name, kind, plate, odometer) VALUES (?, ?, ?, ?)", values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteVehicle(id) {
+    this.transaction(() => {
+      this.run("DELETE FROM vehicle_costs WHERE vehicle_id = ?", [id]);
+      this.run("DELETE FROM vehicle_deadlines WHERE vehicle_id = ?", [id]);
+      this.run("DELETE FROM vehicles WHERE id = ?", [id]);
+    });
+  }
+
+  listVehicleCosts(vehicleId = null) {
+    return vehicleId
+      ? this.all("SELECT * FROM vehicle_costs WHERE vehicle_id = ? ORDER BY date, id", [vehicleId])
+      : this.all("SELECT * FROM vehicle_costs ORDER BY date, id");
+  }
+
+  saveVehicleCost({ id = null, vehicle_id, date, kind = "fuel", amount, odometer = null, liters_x100 = null, note = "", transaction_id = null }) {
+    if (!(amount > 0)) throw new UserError("Kwota musi być większa od zera.");
+    if (odometer !== null && !(odometer >= 0)) throw new UserError("Przebieg nie może być ujemny.");
+    if (liters_x100 !== null && !(liters_x100 >= 0)) throw new UserError("Litry nie mogą być ujemne.");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) throw new UserError("Podaj datę.");
+    const values = [vehicle_id, date, kind, amount, odometer, liters_x100 || null, String(note || "").trim(), transaction_id];
+    if (id) {
+      this.run(`UPDATE vehicle_costs SET vehicle_id = ?, date = ?, kind = ?, amount = ?, odometer = ?, liters_x100 = ?,
+        note = ?, transaction_id = ? WHERE id = ?`, [...values, id]);
+      return id;
+    }
+    this.run(`INSERT INTO vehicle_costs(vehicle_id, date, kind, amount, odometer, liters_x100, note, transaction_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteVehicleCost(id) { this.run("DELETE FROM vehicle_costs WHERE id = ?", [id]); }
+
+  vehicleTransactionIds() {
+    return new Set(this.all("SELECT transaction_id FROM vehicle_costs WHERE transaction_id IS NOT NULL").map((r) => r.transaction_id));
+  }
+
+  listDeadlines(vehicleId = null) {
+    return vehicleId
+      ? this.all("SELECT * FROM vehicle_deadlines WHERE vehicle_id = ? ORDER BY id", [vehicleId])
+      : this.all("SELECT * FROM vehicle_deadlines ORDER BY id");
+  }
+
+  saveDeadline({ id = null, vehicle_id, name, due_date = "", due_km = null, repeat_months = 0, repeat_km = 0, amount = 0, planned_id = null }) {
+    name = String(name || "").trim();
+    if (!name) throw new UserError("Podaj nazwę terminu.");
+    if (!due_date && due_km === null) throw new UserError("Podaj datę albo przebieg, przy którym przypomnieć.");
+    if (![0, 1, 3, 6, 12, 24, 36].includes(repeat_months) || !(repeat_km >= 0) || !(amount >= 0)) throw new UserError("Niepoprawny cykl albo kwota.");
+    const values = [vehicle_id, name, due_date || "", due_km, repeat_months, repeat_km, amount, planned_id];
+    if (id) {
+      this.run(`UPDATE vehicle_deadlines SET vehicle_id = ?, name = ?, due_date = ?, due_km = ?, repeat_months = ?,
+        repeat_km = ?, amount = ?, planned_id = ? WHERE id = ?`, [...values, id]);
+      return id;
+    }
+    this.run(`INSERT INTO vehicle_deadlines(vehicle_id, name, due_date, due_km, repeat_months, repeat_km, amount, planned_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteDeadline(id) { this.run("DELETE FROM vehicle_deadlines WHERE id = ?", [id]); }
 }
