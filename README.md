@@ -23,7 +23,7 @@ kategorie i budżety są zapisane w pamięci iPhone'a i nigdzie nie są wysyłan
 
 - Import wyciągu CSV z Credit Agricole (CA24) i PKO BP; inne banki (np. mBank, ING) rozpoznawane automatycznie po nazwach kolumn.
 - Automatyczne kategorie (te same reguły co na komputerze).
-- Podsumowanie miesiąca, wydatki wg kategorii, prognoza na koniec miesiąca, wykres 6 miesięcy.
+- **Pulpit**: saldo miesiąca z linią salda narastająco, przychody, wydatki, stopa oszczędności, prognoza na koniec miesiąca, wydatki wg kategorii, przychody i wydatki z 6 miesięcy, przychody wg źródeł i podsumowanie miesięcy.
 - Lista transakcji z wyszukiwaniem, zmiana kategorii, notatki, nowe reguły.
 - Budżety (limity na kategorie) z kopiowaniem z poprzedniego miesiąca; stuknięcie kategorii pokazuje jej wydatki w danym miesiącu.
 - Ten sam plik bazy `budget.db` co program na Windows – można przenosić dane w obie strony.

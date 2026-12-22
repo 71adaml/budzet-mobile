@@ -423,6 +423,17 @@ export class Repository {
        GROUP BY t.category_id ORDER BY total DESC`, [start, end]);
   }
 
+  /** { 'RRRR-MM': liczba operacji z wyciągu } – wszystkie, łącznie z przelewami własnymi. */
+  countByMonth(months) {
+    if (!months.length) return {};
+    const marks = months.map(() => "?").join(",");
+    const rows = this.all(
+      `SELECT substr(date, 1, 7) AS m, COUNT(*) AS n FROM transactions
+       WHERE substr(date, 1, 7) IN (${marks}) GROUP BY m`, months);
+    const found = Object.fromEntries(rows.map((r) => [r.m, r.n]));
+    return Object.fromEntries(months.map((m) => [m, found[m] ?? 0]));
+  }
+
   /** { 'RRRR-MM': { income, expenses } } dla podanych miesięcy. */
   totalsByMonth(months) {
     if (!months.length) return {};

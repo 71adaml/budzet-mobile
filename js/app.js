@@ -4,13 +4,14 @@ import { Repository, DEFAULT_PROFILES, MOBILE_PROFILES, UNCATEGORIZED, UserError
 import { parseWithBestProfile, detectProfile } from "./importer.js";
 import { suggestKeyword } from "./categorizer.js";
 import * as store from "./store.js";
+import { monthRows, savingsRate, linePoints } from "./dashboard.js";
 import {
   formatPln, monthLabel, monthShortLabel, shiftMonth, currentMonth, monthStart, monthEnd,
   monthOf, daysInMonth, todayISO, displayDate, dayHeader, escapeHtml as h, parseUserAmount,
   formatNumber,
 } from "./format.js";
 
-export const APP_VERSION = "1.3.0";
+export const APP_VERSION = "1.4.0";
 
 const state = {
   SQL: null,
@@ -105,7 +106,7 @@ function guarded(fn) {
 }
 
 // ---------------------------------------------------------------- render
-const TITLES = { summary: "Podsumowanie", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej" };
+const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej" };
 
 function render() {
   const withMonth = ["summary", "transactions", "budgets"].includes(state.view);
@@ -178,30 +179,61 @@ function renderSummary() {
   }).join("");
 
   // Ostatnie 6 miesięcy
-  const months = Array.from({ length: 6 }, (_, i) => shiftMonth(state.month, i - 5));
-  const byMonth = repo.totalsByMonth(months);
-  const top = Math.max(1, ...months.map((m) => Math.max(byMonth[m].income, byMonth[m].expenses)));
-  const chart = months.map((m) => `
-    <button class="col ${m === state.month ? "current" : ""}" data-action="month" data-month="${m}"
-      aria-label="${monthLabel(m)}: przychody ${formatPln(byMonth[m].income)}, wydatki ${formatPln(byMonth[m].expenses)}">
-      <div class="bars"><span class="inc" style="height:${(byMonth[m].income / top) * 100}%"></span><span class="exp" style="height:${(byMonth[m].expenses / top) * 100}%"></span></div>
-      <small>${monthShortLabel(m)}</small>
+  const history = monthRows(repo, state.month);
+  const top = Math.max(1, ...history.map((r) => Math.max(r.income, r.expenses)));
+  const chart = history.map((r) => `
+    <button class="col ${r.month === state.month ? "current" : ""}" data-action="month" data-month="${r.month}"
+      aria-label="${monthLabel(r.month)}: przychody ${formatPln(r.income)}, wydatki ${formatPln(r.expenses)}">
+      <div class="bars"><span class="inc" style="height:${(r.income / top) * 100}%"></span><span class="exp" style="height:${(r.expenses / top) * 100}%"></span></div>
+      <small>${monthShortLabel(r.month)}</small>
     </button>`).join("");
 
+  const rate = savingsRate(income, expenses);
+  const spark = linePoints(history.map((r) => r.cumulative), 300, 56);
+  const sources = repo.incomeByCategory(start, end).filter((s) => s.total > 0);
+  const sourceTop = Math.max(1, ...sources.map((s) => s.total));
+  const sourceRows = sources.map((s) => `
+    <div class="cat-row static">
+      <div class="cat-line"><span>${h(s.name)}</span><b>${formatPln(s.total)}</b></div>
+      <div class="bar"><span style="width:${(s.total / sourceTop) * 100}%"></span></div>
+    </div>`).join("");
+  const table = [...history].reverse().map((r) => `
+    <tr${r.month === state.month ? ' class="current"' : ""}>
+      <th scope="row"><button class="link" data-action="month" data-month="${r.month}">${monthShortLabel(r.month)} ${r.month.slice(2, 4)}</button></th>
+      <td class="pos">${formatPln(r.income)}</td><td>${formatPln(r.expenses)}</td>
+      <td class="${r.balance < 0 ? "neg" : "pos"}">${formatPln(r.balance, true)}</td>
+      <td>${r.savingsRate === null ? "—" : `${r.savingsRate}%`}</td></tr>`).join("");
+  const hour = new Date().getHours();
+  const greeting = hour < 5 || hour >= 18 ? "Dobry wieczór" : "Dzień dobry";
+
   return `
-    <div class="stats">
+    <p class="greeting">${greeting} · ${h(dayHeader(todayISO()))}</p>
+    <section class="hero" aria-label="Saldo miesiąca">
+      <small>Saldo · ${h(monthLabel(state.month))}</small>
+      <b>${formatPln(balance, true)}</b>
+      <span>+${formatPln(income)} / −${formatPln(expenses)}</span>
+      <svg viewBox="0 0 300 56" preserveAspectRatio="none" aria-hidden="true"><polyline points="${spark}"/></svg>
+      <small>Saldo narastająco · ostatnie 6 miesięcy</small>
+    </section>
+    <div class="stats two">
       <div class="stat"><small>Przychody</small><b class="pos">${formatPln(income)}</b></div>
       <div class="stat"><small>Wydatki</small><b class="neg">${formatPln(expenses)}</b></div>
-      <div class="stat"><small>Saldo</small><b class="${balance < 0 ? "neg" : "pos"}">${formatPln(balance, true)}</b></div>
+      <div class="stat"><small>Stopa oszczędności</small><b>${rate === null ? "—" : `${rate}%`}</b></div>
+      <div class="stat"><small>${projected !== null ? "Prognoza wydatków" : "Operacje"}</small><b>${projected !== null ? formatPln(projected) : history[history.length - 1].operations}</b></div>
     </div>
-    ${projected !== null ? `<div class="note">Prognoza wydatków na koniec miesiąca: <b>${formatPln(projected)}</b></div>` : ""}
     ${uncategorized ? `<button class="banner" data-action="filter-cat" data-cat="${UNCATEGORIZED}">
       ${uncategorized} ${plural(uncategorized, "transakcja", "transakcje", "transakcji")} bez kategorii – przypisz ›</button>` : ""}
     <h2>Wydatki wg kategorii</h2>
     <div class="card list">${rows || `<div class="empty small">Brak wydatków w tym miesiącu.</div>`}</div>
-    <h2>Ostatnie 6 miesięcy</h2>
+    <h2>Przychody i wydatki</h2>
     <div class="card chart">${chart}</div>
-    <div class="legend"><span class="inc"></span>przychody <span class="exp"></span>wydatki</div>`;
+    <div class="legend"><span class="inc"></span>przychody <span class="exp"></span>wydatki</div>
+    <h2>Przychody wg źródeł</h2>
+    <div class="card list">${sourceRows || `<div class="empty small">Brak przychodów w tym miesiącu.</div>`}</div>
+    <h2>Podsumowanie miesięcy</h2>
+    <div class="card table-wrap"><table class="months">
+      <thead><tr><th scope="col">Miesiąc</th><th scope="col">Przychody</th><th scope="col">Wydatki</th><th scope="col">Saldo</th><th scope="col">Oszcz.</th></tr></thead>
+      <tbody>${table}</tbody></table></div>`;
 }
 
 function plural(n, one, few, many) {
