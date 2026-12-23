@@ -5,14 +5,22 @@ import { parseWithBestProfile, detectProfile } from "./importer.js";
 import { suggestKeyword } from "./categorizer.js";
 import * as store from "./store.js";
 import { monthRows, savingsRate, linePoints } from "./dashboard.js";
+import { plannerOccurrences, upcoming as plannerUpcoming, reminders as plannerReminders, status as occStatus,
+  summarize as plannerSummary, daysBetween, addMonths, REPEAT_LABELS } from "./planner.js";
+import { forecast as cashflowForecast, DEFAULT_HORIZON, DEFAULT_THRESHOLD } from "./cashflow.js";
+import { METER_KINDS, mediaStats } from "./media.js";
+import { CONTRACT_KINDS, RENEW_LABELS, summarize as summarizeContracts, addToPlanner as addContractToPlanner } from "./contracts.js";
+import { VEHICLE_KINDS, COST_KINDS, DEADLINE_REPEATS, vehicleSummary, candidates, fromTransaction as vehicleFromTransaction,
+  describe, markDone, addToPlanner } from "./vehicles.js";
+import { summarize as sharedSummary, balanceText, settleUp, fromTransaction, expenseBalance } from "./shared.js";
 import { wealthSummary, simulate, baseline, monthAfter, monthlyNeeded, AVALANCHE, SNOWBALL } from "./wealth.js";
 import {
   formatPln, monthLabel, monthShortLabel, shiftMonth, currentMonth, monthStart, monthEnd,
-  monthOf, daysInMonth, todayISO, displayDate, dayHeader, escapeHtml as h, parseUserAmount,
+  monthOf, daysInMonth, todayISO, MONTHS_SHORT, displayDate, dayHeader, escapeHtml as h, parseUserAmount,
   formatNumber,
 } from "./format.js";
 
-export const APP_VERSION = "1.5.0";
+export const APP_VERSION = "1.11.0";
 
 const state = {
   SQL: null,
@@ -25,6 +33,14 @@ const state = {
   lastImport: null,
   meta: { dirty: false, savedToFileAt: null, openedFile: null },
   plan: { strategy: AVALANCHE, extra: 0 },
+  plannerDay: null,     // wybrany dzień w kalendarzu płatności
+  meterId: null,        // wybrany licznik w Mediach
+  vehicleId: null,      // wybrany pojazd (null = wszystkie)
+  cashflow: {           // próg i horyzont zapamiętane w telefonie, saldo wpisane ręcznie – do zamknięcia
+    start: null,
+    horizon: Number(localStorage.getItem("cashflow.horizon")) || DEFAULT_HORIZON,
+    threshold: localStorage.getItem("cashflow.threshold") !== null ? Number(localStorage.getItem("cashflow.threshold")) : DEFAULT_THRESHOLD,
+  },
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -108,21 +124,35 @@ function guarded(fn) {
 }
 
 // ---------------------------------------------------------------- render
-const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty" };
+const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty", planner: "Kalendarz płatności", cashflow: "Cashflow", shared: "Wspólne wydatki", media: "Media", vehicles: "Pojazdy", contracts: "Umowy i dokumenty" };
+const MODULE_VIEWS = ["accounts", "planner", "cashflow", "shared", "media", "vehicles", "contracts"]; // otwierane z Więcej → Moduły
 
 function render() {
-  const withMonth = ["summary", "transactions", "budgets"].includes(state.view);
+  const withMonth = ["summary", "transactions", "budgets", "planner", "shared"].includes(state.view);
   $("#title").textContent = TITLES[state.view];
   $("#month-bar").hidden = !withMonth;
   $("#month-label").textContent = monthLabel(state.month);
   $("#sync-dot").hidden = !state.meta.dirty || !state.repo?.transactionCount();
   document.querySelectorAll(".tabbar button").forEach((b) => {
-    b.classList.toggle("active", b.dataset.view === (state.view === "accounts" ? "more" : state.view));
+    b.classList.toggle("active", b.dataset.view === (MODULE_VIEWS.includes(state.view) ? "more" : state.view));
   });
   const view = { summary: renderSummary, transactions: renderTransactions, import: renderImport,
-    budgets: renderBudgets, more: renderMore, accounts: renderAccounts }[state.view];
+    budgets: renderBudgets, more: renderMore, accounts: renderAccounts, planner: renderPlanner, cashflow: renderCashflow, shared: renderShared, media: renderMedia, vehicles: renderVehicles, contracts: renderContracts }[state.view];
   $("#view").innerHTML = view();
   bindView();
+  updateBadge();
+}
+
+/** Liczba płatności do przypomnienia na ikonie aplikacji (iOS 16.4+ i Android, po instalacji). */
+function updateBadge() {
+  if (!("setAppBadge" in navigator) || !state.repo) return;
+  try {
+    const count = plannerReminders(state.repo, todayISO()).length + vehicleSummary(state.repo, todayISO()).alerts.length
+      + summarizeContracts(state.repo.listContracts(), todayISO()).alerts.length;
+    (count ? navigator.setAppBadge(count) : navigator.clearAppBadge()).catch(() => {});
+  } catch (exc) {
+    console.warn(exc);
+  }
 }
 
 function categoryOptions(selected, { all = false } = {}) {
@@ -224,6 +254,7 @@ function renderSummary() {
       <div class="stat"><small>${projected !== null ? "Prognoza wydatków" : "Operacje"}</small><b>${projected !== null ? formatPln(projected) : history[history.length - 1].operations}</b></div>
     </div>
     ${wealthTiles()}
+    ${upcomingCard()}
     ${uncategorized ? `<button class="banner" data-action="filter-cat" data-cat="${UNCATEGORIZED}">
       ${uncategorized} ${plural(uncategorized, "transakcja", "transakcje", "transakcji")} bez kategorii – przypisz ›</button>` : ""}
     <h2>Wydatki wg kategorii</h2>
@@ -238,6 +269,769 @@ function renderSummary() {
       <thead><tr><th scope="col">Miesiąc</th><th scope="col">Przychody</th><th scope="col">Wydatki</th><th scope="col">Saldo</th><th scope="col">Oszcz.</th></tr></thead>
       <tbody>${table}</tbody></table></div>`;
 }
+
+// ------------------------------------------------------ planer płatności
+const WEEKDAYS = ["Pn", "Wt", "Śr", "Cz", "Pt", "So", "Nd"];
+const OCC_CLASS = { paid: "pos", overdue: "neg", today: "warn-text", remind: "warn-text", upcoming: "" };
+
+function occStatusText(o, today) {
+  const st = occStatus(o, today);
+  if (st === "paid") return `zapłacone ${displayDate(o.paidOn).slice(0, 5)}${o.auto ? " (z banku)" : ""}`;
+  if (st === "overdue") { const d = daysBetween(o.due, today); return `po terminie (${d} ${d === 1 ? "dzień" : "dni"})`; }
+  if (st === "today") return "dziś";
+  const d = daysBetween(today, o.due);
+  return d === 1 ? "jutro" : `za ${d} dni`;
+}
+
+function upcomingCard() {
+  const today = todayISO();
+  const planned = state.repo.listPlanned().length;
+  if (!planned) {
+    return `<button class="banner soft" data-action="go" data-view="planner">Kalendarz płatności: dodaj raty i rachunki, a przypomnę o terminach ›</button>`;
+  }
+  const soon = plannerUpcoming(state.repo, today);
+  const total = soon.reduce((sum, o) => sum + o.amount, 0);
+  const rows = soon.slice(0, 5).map((o) => `
+    <div class="cat-line up-row"><span><small class="${OCC_CLASS[occStatus(o, today)]}">${occStatus(o, today) === "overdue" ? "po terminie" : displayDate(o.due).slice(0, 5)}</small> ${h(o.name)}</span><b>${formatPln(o.amount)}</b></div>`).join("");
+  return `<button class="card list up-card" data-action="go" data-view="planner" aria-label="Kalendarz płatności">
+      <div class="cat-line"><span><b>Do zapłaty w 7 dni</b></span><b class="${total ? "warn-text" : ""}">${formatPln(total)}</b></div>
+      ${rows || `<div class="sub">Nic do zapłaty w najbliższym tygodniu.</div>`}
+      ${soon.length > 5 ? `<div class="sub">… i jeszcze ${soon.length - 5}</div>` : ""}
+    </button>`;
+}
+
+function renderPlanner() {
+  const repo = state.repo;
+  const today = todayISO();
+  const start = monthStart(state.month);
+  const end = monthEnd(state.month);
+  if (state.plannerDay && (state.plannerDay < start || state.plannerDay > end)) state.plannerDay = null;
+  const items = plannerOccurrences(repo, start, end);
+  const soon = plannerUpcoming(repo, today);
+  const remind = plannerReminders(repo, today);
+  const s = plannerSummary(items, soon, today);
+  const count = (n) => `${n} ${n === 1 ? "płatność" : "płatności"}`;
+
+  const byDay = new Map();
+  for (const o of items) byDay.set(o.due, [...(byDay.get(o.due) || []), o]);
+  const first = new Date(`${start}T00:00:00`);
+  const offset = (first.getDay() + 6) % 7;
+  const days = daysInMonth(state.month);
+  let cells = WEEKDAYS.map((d) => `<div class="cal-head">${d}</div>`).join("") + "<div></div>".repeat(offset);
+  for (let d = 1; d <= days; d += 1) {
+    const iso = `${state.month}-${String(d).padStart(2, "0")}`;
+    const list = byDay.get(iso) || [];
+    const dots = list.slice(0, 3).map((o) => `<i class="dot ${occStatus(o, today)}"></i>`).join("");
+    cells += `<button class="cal-day${iso === today ? " today" : ""}${iso === state.plannerDay ? " sel" : ""}${list.length ? " has" : ""}"
+      data-action="planner-day" data-day="${iso}" aria-label="${d}: ${list.length} płatności"><span>${d}</span><span class="dots">${dots}</span></button>`;
+  }
+
+  const shown = state.plannerDay ? items.filter((o) => o.due === state.plannerDay) : items;
+  let list = "";
+  let day = null;
+  for (const o of shown) {
+    if (o.due !== day) {
+      day = o.due;
+      const diff = daysBetween(today, day);
+      const prefix = diff === 0 ? "Dziś, " : diff === 1 ? "Jutro, " : "";
+      list += `<div class="day">${prefix}${dayHeader(day)}</div>`;
+    }
+    const st = occStatus(o, today);
+    list += `<button class="tx" data-action="occ" data-id="${o.paymentId}" data-due="${o.due}">
+      <div class="tx-main"><div class="desc">${st === "paid" ? "✓ " : ""}${h(o.name)}</div>
+        <div class="meta"><span class="chip">${h(o.repeatLabel)}</span><span class="note-ico ${OCC_CLASS[st]}">${occStatusText(o, today)}</span></div></div>
+      <b class="${st === "paid" ? "pos" : ""}">${formatPln(o.amount)}</b></button>`;
+  }
+
+  return `
+    ${remind.length ? `<div class="banner static">🔔 ${remind.slice(0, 3).map((o) => `<b>${h(o.name)}</b> ${formatPln(o.amount)} – ${occStatusText(o, today)}`).join("; ")}${remind.length > 3 ? ` i jeszcze ${remind.length - 3}` : ""}</div>` : ""}
+    <div class="stats two">
+      <div class="stat"><small>Do zapłaty w 7 dni</small><b class="${s.dueSoon ? "warn-text" : ""}">${formatPln(s.dueSoon)}</b><small>${count(s.dueSoonCount)}</small></div>
+      <div class="stat"><small>Po terminie</small><b class="${s.overdueCount ? "neg" : ""}">${formatPln(s.overdue)}</b><small>${count(s.overdueCount)}</small></div>
+      <div class="stat"><small>Zostało w miesiącu</small><b>${formatPln(s.left)}</b><small>${count(s.leftCount)}</small></div>
+      <div class="stat"><small>Zapłacone</small><b class="${s.paid ? "pos" : ""}">${formatPln(s.paid)}</b><small>${s.paidCount} z ${s.totalCount}</small></div>
+    </div>
+    <div class="card cal">${cells}</div>
+    <div class="legend"><i class="dot paid"></i>zapłacone <i class="dot remind"></i>wkrótce <i class="dot overdue"></i>po terminie <i class="dot upcoming"></i>później</div>
+    <h2>${state.plannerDay ? `${h(dayHeader(state.plannerDay))} · <button class="link" data-action="planner-day" data-day="${state.plannerDay}">cały miesiąc</button>` : "Płatności w miesiącu"}</h2>
+    <div class="card list">${list || `<div class="empty small">${repo.listPlanned().length ? "Brak płatności w tym okresie." : "Dodaj ratę, czynsz albo polisę – przypomnę o terminie."}</div>`}</div>
+    <button class="btn primary" data-action="edit-planned">+ Płatność</button>
+    <p class="sub center">Płatność z „opisem w banku” odhaczy się sama po imporcie wyciągu. Stałe opłaty wykryte w programie na komputerze dodasz tam przyciskiem „Dodaj ze stałych opłat” – ta sama baza.</p>`;
+}
+
+function openOccurrence(paymentId, due) {
+  const today = todayISO();
+  const o = plannerOccurrences(state.repo, due, due).find((x) => x.paymentId === paymentId);
+  if (!o) return;
+  const st = occStatus(o, today);
+  const action = st === "paid"
+    ? (o.auto ? `<p class="sub">Odhaczone na podstawie transakcji z banku z ${displayDate(o.paidOn)}.</p>`
+      : `<button class="btn" data-action="unpaid" data-id="${paymentId}" data-due="${due}">Cofnij „zapłacone”</button>`)
+    : `<button class="btn primary" data-action="paid" data-id="${paymentId}" data-due="${due}">✓ Oznacz jako zapłacone</button>`;
+  openSheet(o.name, `
+    <div class="note"><b>${formatPln(o.amount)}</b> · termin ${displayDate(o.due)} · ${h(o.repeatLabel)}<br>
+      <span class="${OCC_CLASS[st]}">${occStatusText(o, today)}</span></div>
+    ${action}
+    <button class="btn" data-action="edit-planned" data-id="${paymentId}">Edytuj płatność</button>`);
+}
+
+function openPlanned(id) {
+  const p = (id && state.repo.listPlanned().find((x) => x.id === id))
+    || { name: "", amount: 0, due_date: state.plannerDay || todayISO(), repeat_months: 1, remind_days: 1, keyword: "", end_date: "" };
+  openSheet(id ? "Płatność" : "Nowa płatność", `
+    <label class="field">Nazwa<input id="f-name" value="${h(p.name)}" placeholder="np. Rata hipoteki, Czynsz, OC"></label>
+    ${amountField("f-amount", "Kwota (zł)", p.amount)}
+    <label class="field">Termin (pierwszy)<input id="f-date" type="date" value="${h(p.due_date)}"></label>
+    <label class="field">Powtarzanie<select id="f-repeat">${Object.entries(REPEAT_LABELS).map(([k, v]) =>
+      `<option value="${k}" ${Number(k) === p.repeat_months ? "selected" : ""}>${v[0].toUpperCase() + v.slice(1)}</option>`).join("")}</select></label>
+    <label class="field">Przypomnij (dni przed terminem)<input id="f-remind" type="number" inputmode="numeric" min="0" max="30" value="${p.remind_days}"></label>
+    <label class="field">Opis w banku (opcjonalnie)<input id="f-keyword" value="${h(p.keyword)}" placeholder="np. HIPOTEKA"></label>
+    <p class="sub">Gdy po imporcie pojawi się wydatek z tymi słowami w pobliżu terminu, płatność odhaczy się sama.</p>
+    <label class="field">Ostatni termin (opcjonalnie)<input id="f-end" type="date" value="${h(p.end_date)}"></label>
+    ${sheetButtons("planned", id)}`);
+}
+
+const savePlanned = guarded(async (id) => {
+  const remind = Number($("#f-remind").value);
+  if (!Number.isInteger(remind)) throw new UserError("Podaj liczbę dni przypomnienia.");
+  state.repo.savePlanned({ id, name: $("#f-name").value, amount: readAmount("f-amount", "kwota"),
+    due_date: $("#f-date").value, repeat_months: Number($("#f-repeat").value), remind_days: remind,
+    keyword: $("#f-keyword").value, end_date: $("#f-end").value });
+  await persist();
+  closeSheet();
+  render();
+  toast("Zapisano.", "good");
+});
+
+const deletePlanned = guarded(async (id) => {
+  if (!confirm("Usunąć tę płatność z planera (wszystkie terminy)?")) return;
+  state.repo.deletePlanned(id);
+  await persist();
+  closeSheet();
+  render();
+});
+
+const setPaid = guarded(async (id, due, paid) => {
+  state.repo.setPlannedPaid(id, due, paid ? todayISO() : null);
+  await persist();
+  closeSheet();
+  render();
+  if (paid) toast("Oznaczono jako zapłacone.", "good");
+});
+
+// --------------------------------------------------------------- cashflow
+const MONTHS_GENITIVE = ["stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca", "lipca",
+  "sierpnia", "września", "października", "listopada", "grudnia"];
+const dayLabel = (iso) => `${Number(iso.slice(8, 10))} ${MONTHS_GENITIVE[Number(iso.slice(5, 7)) - 1]}`;
+
+function cashflowChart(f) {
+  const W = 320, H = 150, P = 4;
+  const values = [...f.points.map((p) => p.balance), f.threshold];
+  const min = Math.min(...values), max = Math.max(...values);
+  const span = max - min || 1;
+  const first = Date.parse(`${f.months[0].month}-01T00:00:00Z`);
+  const last = Date.parse(`${f.points[f.points.length - 1].date}T00:00:00Z`) + 86400000;
+  const x = (iso) => ((Date.parse(`${iso}T00:00:00Z`) - first) / (last - first)) * W;
+  const y = (v) => P + (1 - (v - min) / span) * (H - 2 * P);
+  const line = f.points.map((p) => `${x(p.date).toFixed(1)},${y(p.balance).toFixed(1)}`).join(" ");
+  const ticks = f.months.slice(1).map((m) => {
+    const px = x(`${m.month}-01`).toFixed(1);
+    return `<line x1="${px}" x2="${px}" y1="0" y2="${H}" class="grid"/><text x="${px}" y="${H + 13}">${monthShortLabel(m.month)}</text>`;
+  }).join("");
+  const zero = min < 0 && max > 0 ? `<line x1="0" x2="${W}" y1="${y(0).toFixed(1)}" y2="${y(0).toFixed(1)}" class="zero"/>` : "";
+  return `<svg class="cf-chart" viewBox="0 0 ${W} ${H + 18}" role="img" aria-label="Prognoza salda">
+    ${ticks}${zero}
+    <line x1="0" x2="${W}" y1="${y(f.threshold).toFixed(1)}" y2="${y(f.threshold).toFixed(1)}" class="limit"/>
+    <polyline points="${line}"/></svg>
+    <div class="legend"><span class="inc"></span>saldo <span class="limit-key"></span>próg</div>
+    <div class="sub center">od ${formatPln(min)} do ${formatPln(max)}</div>`;
+}
+
+function renderCashflow() {
+  const cf = state.cashflow;
+  const today = todayISO();
+  const f = cashflowForecast(state.repo, today, { horizon: cf.horizon, threshold: cf.threshold, startBalance: cf.start });
+  const a = f.assumptions;
+  const net = a.avgIncome - a.avgFixed - a.variable;
+  const lastMonth = f.months[f.months.length - 1].month;
+  const banner = f.firstBelow
+    ? `<div class="banner static bad-banner">⚠ Saldo spadnie poniżej ${formatPln(f.threshold)} <b>${dayLabel(f.firstBelow.date)}</b> (${formatPln(f.firstBelow.balance)}). Najniżej ${dayLabel(f.low.date)}: <b>${formatPln(f.low.balance)}</b>.</div>`
+    : `<div class="banner static ok-banner">✓ Saldo nie spada poniżej ${formatPln(f.threshold)}. Najniżej ${dayLabel(f.low.date)}: <b>${formatPln(f.low.balance)}</b>.</div>`;
+  const rows = f.months.map((m) => `<tr><th scope="row">${monthShortLabel(m.month)}</th>
+    <td class="pos">${formatPln(m.income)}</td><td>${formatPln(m.fixed + m.variable)}</td>
+    <td class="${m.low < f.threshold ? "neg" : ""}">${formatPln(m.endBalance)}<br><small class="muted">min ${formatPln(m.low)}</small></td></tr>`).join("");
+  const history = a.history.map((m) => `${monthShortLabel(m)} ${m.slice(0, 4)}`).join(", ");
+  return `
+    ${banner}
+    <div class="stats two">
+      <div class="stat"><small>Saldo dziś</small><b>${formatPln(a.startBalance)}</b><small>${cf.start !== null ? "wpisane ręcznie" : a.accounts ? `suma kont bieżących (${a.accounts})` : "brak kont – wpisz saldo"}</small></div>
+      <div class="stat"><small>Najniższe saldo</small><b class="${f.low.balance < f.threshold ? "neg" : "pos"}">${formatPln(f.low.balance)}</b><small>${dayLabel(f.low.date)}</small></div>
+      <div class="stat"><small>Na koniec prognozy</small><b class="${f.end < 0 ? "neg" : ""}">${formatPln(f.end)}</b><small>${h(monthLabel(lastMonth).toLowerCase())}</small></div>
+      <div class="stat"><small>Średnio miesięcznie</small><b class="${net >= 0 ? "pos" : "neg"}">${formatPln(net, true)}</b><small>wpływy minus wydatki</small></div>
+    </div>
+    <div class="card">${cashflowChart(f)}</div>
+    <div class="card">
+      <label class="field">Saldo na dziś (zł)<input id="cf-start" inputmode="decimal" value="${inputAmount(a.startBalance)}" placeholder="0,00"></label>
+      ${cf.start !== null ? `<button class="btn" data-action="cf-accounts">Weź sumę kont</button>` : ""}
+      <label class="field">Próg ostrzeżenia (zł)<input id="cf-threshold" inputmode="decimal" value="${inputAmount(f.threshold)}" placeholder="0,00"></label>
+      <label class="field">Prognoza na<select id="cf-horizon">${[3, 6, 12].map((n) =>
+        `<option value="${n}" ${n === cf.horizon ? "selected" : ""}>${n} ${n === 3 ? "miesiące" : "miesięcy"}</option>`).join("")}</select></label>
+    </div>
+    <h2>Miesiąc po miesiącu</h2>
+    <div class="card table-wrap"><table class="months">
+      <thead><tr><th scope="col">Miesiąc</th><th scope="col">Wpływy</th><th scope="col">Wydatki</th><th scope="col">Na koniec</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>
+    <h2>Na czym opiera się prognoza</h2>
+    <div class="card sub">
+      <b>Wpływy:</b> ${formatPln(a.avgIncome)} miesięcznie około ${a.payday}. dnia (średnia z: ${h(history)}).<br>
+      <b>Stałe płatności:</b> terminy z Kalendarza płatności, średnio ${formatPln(a.avgFixed)} miesięcznie; zaległe liczone od razu.<br>
+      <b>Wydatki zmienne:</b> ${formatPln(a.variable)} miesięcznie, równo każdego dnia (średnie wydatki bez płatności z kalendarza).<br>
+      Stan kont aktualizuj w Konta i kredyty. Program na komputerze uwzględnia też wykryte stałe opłaty, więc jego prognoza może się trochę różnić.
+    </div>`;
+}
+
+// -------------------------------------------------------- wspólne wydatki
+function renderShared() {
+  const repo = state.repo;
+  const cfg = repo.sharedConfig();
+  const who = (p) => (p === "me" ? cfg.meName : cfg.partnerName);
+  const items = repo.listShared(monthStart(state.month), monthEnd(state.month));
+  const settlements = repo.listSettlements();
+  const s = sharedSummary(items, repo.listShared(), settlements);
+  const rows = items.map((e) => {
+    const b = expenseBalance(e);
+    return `<button class="tx" data-action="edit-shared" data-id="${e.id}">
+      <div class="tx-main"><div class="desc">${h(e.description)}</div>
+        <div class="meta"><span class="chip">${displayDate(e.date).slice(0, 5)}</span><span class="chip">${h(who(e.paid_by))}</span><span class="note-ico">${e.my_share}/${100 - e.my_share}${e.transaction_id ? " · z banku" : ""}</span></div></div>
+      <div class="right"><b>${formatPln(e.amount)}</b><small class="${b >= 0 ? "pos" : "neg"}">${formatPln(b, true)}</small></div></button>`;
+  }).join("");
+  const settleRows = settlements.slice(0, 10).map((x) => `
+    <button class="tx" data-action="edit-settlement" data-id="${x.id}"><div class="tx-main"><div class="desc">${h(who(x.paid_by))} oddał(a)</div>
+      <div class="meta"><span class="chip">${displayDate(x.date)}</span>${x.note ? `<span class="note-ico">${h(x.note)}</span>` : ""}</div></div>
+      <b>${formatPln(x.amount)}</b></button>`).join("");
+  return `
+    <section class="card balance-card">
+      <small class="sub">Do wyrównania (wszystkie miesiące)</small>
+      <b class="${s.balance === 0 ? "pos" : ""}">${h(balanceText(s.balance, cfg.meName, cfg.partnerName, formatPln))}</b>
+      ${s.balance ? `<button class="btn primary" data-action="settle">Rozlicz teraz</button>` : ""}
+    </section>
+    <div class="stats two">
+      <div class="stat"><small>Zapłacił(a): ${h(cfg.meName)}</small><b>${formatPln(s.paidMe)}</b></div>
+      <div class="stat"><small>Zapłacił(a): ${h(cfg.partnerName)}</small><b>${formatPln(s.paidPartner)}</b></div>
+      <div class="stat"><small>Udział: ${h(cfg.meName)}</small><b>${formatPln(s.myCost)}</b><small>${h(cfg.partnerName)}: ${formatPln(s.partnerCost)}</small></div>
+      <div class="stat"><small>Bilans miesiąca</small><b class="${s.monthBalance >= 0 ? "pos" : "neg"}">${formatPln(s.monthBalance, true)}</b><small>${s.count} ${plural(s.count, "wydatek", "wydatki", "wydatków")}</small></div>
+    </div>
+    <h2>Wydatki w miesiącu</h2>
+    <div class="card list">${rows || `<div class="empty small">Brak wspólnych wydatków. Swój wydatek z banku oznaczysz w Transakcjach (stuknij transakcję → „Wspólny wydatek”).</div>`}</div>
+    <div class="row-buttons"><button class="btn primary" data-action="edit-shared">+ Wydatek</button><button class="btn" data-action="shared-config">Podział i osoby</button></div>
+    <h2>Wyrównania</h2>
+    <div class="card list">${settleRows || `<div class="empty small">Brak wyrównań.</div>`}</div>
+    <button class="btn" data-action="edit-settlement">+ Wyrównanie</button>
+    <p class="sub center">${h(cfg.meName)} i ${h(cfg.partnerName)} · domyślny podział ${cfg.myShare}/${100 - cfg.myShare}. Bilans na plus: ${h(cfg.partnerName)} jest winna/winien Tobie.</p>`;
+}
+
+function personOptions(cfg, selected) {
+  return [["me", cfg.meName], ["partner", cfg.partnerName]].map(([k, v]) =>
+    `<option value="${k}" ${k === selected ? "selected" : ""}>${h(v)}</option>`).join("");
+}
+
+function openShared(id) {
+  const cfg = state.repo.sharedConfig();
+  const e = (id && state.repo.listShared().find((x) => x.id === id))
+    || { date: todayISO() < monthEnd(state.month) ? todayISO() : monthEnd(state.month), description: "", amount: 0, paid_by: "partner", my_share: cfg.myShare, transaction_id: null };
+  openSheet(id ? "Wspólny wydatek" : "Nowy wspólny wydatek", `
+    <label class="field">Data<input id="f-date" type="date" value="${h(e.date)}"></label>
+    <label class="field">Opis<input id="f-name" value="${h(e.description)}" placeholder="np. Zakupy, Prąd, Wakacje"></label>
+    ${amountField("f-amount", "Kwota (zł)", e.amount)}
+    <label class="field">Zapłacił(a)<select id="f-paid">${personOptions(cfg, e.paid_by)}</select></label>
+    <label class="field">Udział – ${h(cfg.meName)} (%)<input id="f-share" type="number" inputmode="numeric" min="0" max="100" value="${e.my_share}"></label>
+    <input type="hidden" id="f-tx" value="${e.transaction_id ?? ""}">
+    ${sheetButtons("shared", id)}`);
+}
+
+function openSettlement(id) {
+  const cfg = state.repo.sharedConfig();
+  const all = state.repo.listShared();
+  const balance = sharedSummary([], all, state.repo.listSettlements()).balance;
+  const x = (id && state.repo.listSettlements().find((r) => r.id === id))
+    || settleUp(balance, todayISO()) || { date: todayISO(), amount: 0, paid_by: "partner", note: "" };
+  openSheet(id ? "Wyrównanie" : "Nowe wyrównanie", `
+    <label class="field">Data<input id="f-date" type="date" value="${h(x.date)}"></label>
+    ${amountField("f-amount", "Kwota (zł)", x.amount)}
+    <label class="field">Oddał(a)<select id="f-paid">${personOptions(cfg, x.paid_by)}</select></label>
+    <label class="field">Notatka<input id="f-name" value="${h(x.note)}"></label>
+    ${sheetButtons("settlement", id)}`);
+}
+
+function openSharedConfig() {
+  const cfg = state.repo.sharedConfig();
+  openSheet("Podział i osoby", `
+    <label class="field">Ja<input id="f-me" value="${h(cfg.meName)}"></label>
+    <label class="field">Druga osoba<input id="f-partner" value="${h(cfg.partnerName)}"></label>
+    <label class="field">Mój domyślny udział (%)<input id="f-share" type="number" inputmode="numeric" min="0" max="100" value="${cfg.myShare}"></label>
+    <div class="row-buttons"><button class="btn primary" data-action="save-shared-config">Zapisz</button></div>`);
+}
+
+const readShare = () => {
+  const share = Number($("#f-share").value);
+  if (!Number.isInteger(share)) throw new UserError("Udział podaj w procentach (0–100).");
+  return share;
+};
+
+const saveSharedItem = guarded(async (kind, id) => {
+  if (kind === "shared") {
+    state.repo.saveShared({ id, date: $("#f-date").value, description: $("#f-name").value, amount: readAmount("f-amount", "kwota"),
+      paid_by: $("#f-paid").value, my_share: readShare(), transaction_id: $("#f-tx").value ? Number($("#f-tx").value) : null });
+  } else if (kind === "settlement") {
+    state.repo.saveSettlement({ id, date: $("#f-date").value, amount: readAmount("f-amount", "kwota"), paid_by: $("#f-paid").value, note: $("#f-name").value });
+  } else {
+    state.repo.setSharedConfig($("#f-me").value, $("#f-partner").value, readShare());
+  }
+  await persist();
+  closeSheet();
+  render();
+  toast("Zapisano.", "good");
+});
+
+const deleteSharedItem = guarded(async (kind, id) => {
+  if (!confirm(kind === "shared" ? "Usunąć ten wspólny wydatek?" : "Usunąć to wyrównanie?")) return;
+  if (kind === "shared") state.repo.deleteShared(id); else state.repo.deleteSettlement(id);
+  await persist();
+  closeSheet();
+  render();
+});
+
+const settleNow = guarded(async () => {
+  const cfg = state.repo.sharedConfig();
+  const balance = sharedSummary([], state.repo.listShared(), state.repo.listSettlements()).balance;
+  const s = settleUp(balance, todayISO());
+  if (!s) return;
+  if (!confirm(`Zapisać wyrównanie: ${s.paid_by === "me" ? cfg.meName : cfg.partnerName} oddaje ${formatPln(s.amount)}?`)) return;
+  state.repo.saveSettlement(s);
+  await persist();
+  render();
+  toast("Rozliczone.", "good");
+});
+
+const markShared = guarded(async (id) => {
+  const t = state.repo.getTransaction(id);
+  state.repo.saveShared(fromTransaction(t, state.repo.sharedConfig().myShare));
+  await persist();
+  closeSheet();
+  render();
+  toast("Dodano do Wspólnych wydatków.", "good");
+});
+
+// ------------------------------------------------------------------ media
+const fmtValue = (v, places = 1) => v.toLocaleString("pl-PL", { minimumFractionDigits: places, maximumFractionDigits: places }).replace(/\u00a0/g, " ");
+const parseDecimal = (text, places, label) => {
+  const cleaned = String(text).replace(/\s/g, "").replace(",", ".");
+  if (!new RegExp(`^\\d+(\\.\\d{0,${places}})?$`).test(cleaned)) throw new UserError(`Niepoprawna liczba: ${label}.`);
+  return Math.round(parseFloat(cleaned) * 10 ** places);
+};
+const kindLabel = (kind) => (METER_KINDS[kind] || METER_KINDS.other)[0];
+
+function mediaChart(s) {
+  const top = Math.max(...s.months.map((m) => m.usage || 0)) || 1;
+  const cols = s.months.map((m) => `<div class="col"><div class="bars">
+      <span class="inc" style="height:${((m.usage || 0) / top) * 100}%"></span></div><small>${MONTHS_SHORT[Number(m.month.slice(5)) - 1]}</small></div>`).join("");
+  return `<div class="chart media-chart">${cols}</div>
+    <div class="sub center">${s.months.some((m) => m.usage !== null) ? `najwięcej ${fmtValue(top, 0)} ${h(s.meter.unit)} w miesiącu` : "Zużycie pojawi się, gdy odczyty obejmą cały miesiąc."}</div>`;
+}
+
+function renderMedia() {
+  const all = mediaStats(state.repo, todayISO());
+  if (!all.length) {
+    return `<div class="card empty"><p>Dodaj licznik (prąd, gaz, woda…) i wpisuj odczyty, np. raz w miesiącu.
+      Aplikacja policzy zużycie, koszt i ostrzeże, gdy zużycie rośnie.</p>
+      <button class="btn primary" data-action="edit-meter">+ Licznik</button></div>`;
+  }
+  const s = all.find((x) => x.meter.id === state.meterId) || all[0];
+  state.meterId = s.meter.id;
+  const unit = h(s.meter.unit);
+  const chips = all.map((x) => `<button class="meter-chip ${x === s ? "active" : ""}" data-action="pick-meter" data-id="${x.meter.id}">
+      <small>${h(kindLabel(x.meter.kind))}</small><b>${h(x.meter.name)}</b>
+      <small class="${x.warning ? "warn-text" : ""}">${x.warning ? `▲ +${x.change}%` : x.monthlyCost !== null ? `~${formatPln(x.monthlyCost)}/mies.` : "brak danych"}</small></button>`).join("");
+  const months = s.months.filter((m) => m.usage !== null || m.paid).reverse().map((m) => `<tr><th scope="row">${monthShortLabel(m.month)}</th>
+      <td>${m.usage !== null ? `${fmtValue(m.usage)} ${unit}` : "—"}</td><td>${m.cost !== null ? formatPln(m.cost) : "—"}</td>
+      <td class="muted">${m.paid ? formatPln(m.paid) : "—"}</td></tr>`).join("");
+  const rs = [...s.readings].reverse();
+  const readings = rs.slice(0, 12).map((r, i) => {
+    const prev = rs[i + 1];
+    const used = prev ? (r.value_milli - prev.value_milli) / 1000 : null;
+    return `<button class="tx" data-action="edit-reading" data-id="${r.id}"><div class="tx-main"><div class="desc">${fmtValue(r.value_milli / 1000, 3)} ${unit}</div>
+      <div class="meta"><span class="chip">${displayDate(r.date)}</span></div></div>
+      <div class="right">${used !== null ? `<b>+${fmtValue(used)}</b><small class="muted">${fmtValue(used / Math.max(daysBetween(prev.date, r.date), 1), 2)}/dzień</small>` : ""}</div></button>`;
+  }).join("");
+  const banner = s.warning
+    ? `<div class="banner static bad-banner">▲ Ostatnio zużycie o <b>${s.change}%</b> wyższe niż średnio (${fmtValue(s.recentDaily, 2)} vs ${fmtValue(s.daily, 2)} ${unit}/dzień).</div>` : "";
+  return `
+    <div class="meter-chips">${chips}<button class="meter-chip add" data-action="edit-meter">+ Licznik</button></div>
+    ${banner}
+    <button class="btn primary wide" data-action="edit-reading">+ Odczyt – ${h(s.meter.name)}</button>
+    <div class="stats two">
+      <div class="stat"><small>Ostatni odczyt</small><b>${s.last ? `${fmtValue(s.last.value_milli / 1000)} ${unit}` : "—"}</b><small>${s.last ? `${displayDate(s.last.date)} · ${s.daysSince} dni temu` : "dodaj pierwszy"}</small></div>
+      <div class="stat"><small>Średnio dziennie</small><b>${s.daily !== null ? `${fmtValue(s.daily, 2)} ${unit}` : "—"}</b><small>${s.daily !== null ? `z ${s.readings.length} odczytów` : "potrzebne 2 odczyty"}</small></div>
+      <div class="stat"><small>Miesięcznie (szac.)</small><b class="pos">${s.monthlyCost !== null ? formatPln(s.monthlyCost) : "—"}</b><small>${s.monthlyUsage !== null ? `~${fmtValue(s.monthlyUsage, 0)} ${unit}` : ""}</small></div>
+      <div class="stat"><small>Ostatni okres</small><b class="${s.warning ? "warn-text" : ""}">${s.change !== null ? `${s.change > 0 ? "+" : ""}${s.change}%` : "—"}</b><small>${s.change !== null ? "vs średnia" : "potrzebne 3 odczyty"}</small></div>
+    </div>
+    <h2>Zużycie w miesiącach</h2>
+    <div class="card">${mediaChart(s)}</div>
+    ${months ? `<h2>Miesiące</h2><div class="card table-wrap"><table class="months">
+      <thead><tr><th scope="col">Miesiąc</th><th scope="col">Zużycie</th><th scope="col">Koszt</th><th scope="col">Z banku</th></tr></thead>
+      <tbody>${months}</tbody></table></div>` : ""}
+    <h2>Odczyty</h2>
+    <div class="card list">${readings || `<div class="empty small">Brak odczytów.</div>`}</div>
+    <div class="row-buttons"><button class="btn" data-action="edit-meter" data-id="${s.meter.id}">Edytuj licznik</button></div>
+    <p class="sub center">Zużycie w miesiącu liczone liniowo między odczytami, więc nie trzeba spisywać licznika równo 1. dnia.</p>`;
+}
+
+function openMeter(id) {
+  const m = (id && state.repo.listMeters().find((x) => x.id === id))
+    || { name: "", kind: "electricity", unit: "kWh", price_x10000: 0, fixed_monthly: 0, keyword: "" };
+  const kinds = Object.entries(METER_KINDS).map(([k, [label]]) => `<option value="${k}" ${k === m.kind ? "selected" : ""}>${label}</option>`).join("");
+  openSheet(id ? "Licznik" : "Nowy licznik", `
+    <label class="field">Nazwa<input id="f-name" value="${h(m.name)}" placeholder="np. Prąd – mieszkanie"></label>
+    <label class="field">Rodzaj<select id="f-kind">${kinds}</select></label>
+    <label class="field">Jednostka<input id="f-unit" value="${h(m.unit)}"></label>
+    <label class="field">Cena za jednostkę (zł)<input id="f-price" inputmode="decimal" value="${m.price_x10000 ? fmtValue(m.price_x10000 / 10000, 4).replace(/ /g, "") : ""}" placeholder="np. 1,05"></label>
+    ${amountField("f-fixed", "Opłaty stałe / mies. (zł)", m.fixed_monthly)}
+    <label class="field">Opis w banku (opcjonalnie)<input id="f-keyword" value="${h(m.keyword)}" placeholder="np. TAURON"></label>
+    <p class="sub">Cena razem z opłatami zmiennymi z rachunku; opłaty stałe to abonament i przesył. „Opis w banku” pokaże zapłacone rachunki obok kosztu.</p>
+    ${sheetButtons("meter", id)}`);
+}
+
+function openReading(id) {
+  const s = mediaStats(state.repo, todayISO()).find((x) => x.meter.id === state.meterId);
+  if (!s) return;
+  const r = (id && s.readings.find((x) => x.id === id)) || { date: todayISO(), value_milli: null };
+  openSheet(`Odczyt – ${s.meter.name}`, `
+    <label class="field">Data<input id="f-date" type="date" value="${h(r.date)}"></label>
+    <label class="field">Stan licznika (${h(s.meter.unit)})<input id="f-value" inputmode="decimal" value="${r.value_milli !== null ? String(r.value_milli / 1000).replace(".", ",") : ""}"
+      placeholder="${s.last ? String(s.last.value_milli / 1000).replace(".", ",") : "0"}"></label>
+    ${!id && s.last ? `<p class="sub">Poprzedni: ${fmtValue(s.last.value_milli / 1000, 3)} ${h(s.meter.unit)} (${displayDate(s.last.date)})</p>` : ""}
+    ${sheetButtons("reading", id)}`);
+  if (!id) setTimeout(() => $("#f-value")?.focus(), 250);
+}
+
+const saveMediaItem = guarded(async (kind, id) => {
+  if (kind === "meter") {
+    const price = $("#f-price").value.trim() ? parseDecimal($("#f-price").value, 4, "cena") : 0;
+    const mid = state.repo.saveMeter({ id, name: $("#f-name").value, kind: $("#f-kind").value, unit: $("#f-unit").value,
+      price_x10000: price, fixed_monthly: readAmount("f-fixed", "opłaty stałe"), keyword: $("#f-keyword").value });
+    state.meterId = mid;
+  } else {
+    state.repo.saveReading({ id, meter_id: state.meterId, date: $("#f-date").value, value_milli: parseDecimal($("#f-value").value, 3, "stan licznika") });
+  }
+  await persist();
+  closeSheet();
+  render();
+  toast("Zapisano.", "good");
+});
+
+const deleteMediaItem = guarded(async (kind, id) => {
+  if (!confirm(kind === "meter" ? "Usunąć licznik razem z odczytami?" : "Usunąć ten odczyt?")) return;
+  if (kind === "meter") { state.repo.deleteMeter(id); state.meterId = null; } else state.repo.deleteReading(id);
+  await persist();
+  closeSheet();
+  render();
+});
+
+// ---------------------------------------------------------------- pojazdy
+const DEADLINE_PRESETS = ["OC", "AC", "Przegląd techniczny", "Wymiana oleju i filtrów", "Wymiana opon", "Rozrząd"];
+const KIND_CLASS = { fuel: "k-fuel", service: "k-service", insurance: "k-ins", other: "k-other" };
+const kmText = (n) => (n === null || n === undefined ? "—" : `${n.toLocaleString("pl-PL").replace(/\u00a0/g, " ")} km`);
+const vehicleName = (id) => state.repo.listVehicles().find((v) => v.id === id)?.name || "";
+
+function vehiclesChart(sum) {
+  const top = Math.max(...sum.months.map((m) => m.total)) || 1;
+  const cols = sum.months.map((m) => `<div class="col"><div class="stack" style="height:${(m.total / top) * 100}%">
+      ${Object.keys(COST_KINDS).filter((k) => m.byKind[k]).map((k) => `<span class="${KIND_CLASS[k]}" style="flex:${m.byKind[k]}"></span>`).join("")}</div>
+      <small>${MONTHS_SHORT[Number(m.month.slice(5)) - 1]}</small></div>`).join("");
+  const used = Object.keys(COST_KINDS).filter((k) => sum.months.some((m) => m.byKind[k]));
+  return `<div class="chart vehicle-chart">${cols}</div>
+    <div class="legend">${used.map((k) => `<span class="${KIND_CLASS[k]}"></span>${COST_KINDS[k]}`).join(" ")}</div>`;
+}
+
+function renderVehicles() {
+  const repo = state.repo;
+  const vehicles = repo.listVehicles();
+  if (!vehicles.length) {
+    return `<div class="card empty"><p>Dodaj pojazd, a potem tankowania, serwis i terminy: OC, przegląd, wymianę oleju.
+      Aplikacja przypomni o terminach i policzy spalanie oraz koszt na km.</p>
+      <button class="btn primary" data-action="edit-vehicle">+ Pojazd</button></div>`;
+  }
+  if (state.vehicleId && !vehicles.some((v) => v.id === state.vehicleId)) state.vehicleId = null;
+  if (vehicles.length === 1) state.vehicleId = null;
+  const today = todayISO();
+  const sum = vehicleSummary(repo, today, state.vehicleId);
+  const cand = candidates(repo, today).length;
+  const chips = vehicles.length > 1 ? `<div class="meter-chips">
+      <button class="meter-chip small ${state.vehicleId === null ? "active" : ""}" data-action="pick-vehicle" data-id="0"><b>Wszystkie</b></button>
+      ${vehicles.map((v) => `<button class="meter-chip small ${v.id === state.vehicleId ? "active" : ""}" data-action="pick-vehicle" data-id="${v.id}">
+        <small>${VEHICLE_KINDS[v.kind] || "Inny"}</small><b>${h(v.name)}</b></button>`).join("")}</div>` : "";
+  const deadlines = sum.deadlines.map((d) => {
+    const when = [d.deadline.due_date ? displayDate(d.deadline.due_date) : "", d.deadline.due_km !== null ? kmText(d.deadline.due_km) : ""].filter(Boolean).join(" / ");
+    const cls = d.state === "overdue" ? "neg" : d.state === "soon" ? "warn-text" : "muted";
+    return `<button class="tx" data-action="deadline" data-id="${d.deadline.id}"><div class="tx-main">
+      <div class="desc">${d.needsAttention ? `<b class="${cls}">! </b>` : ""}${h(d.deadline.name)}${d.deadline.planned_id ? ` <span class="chip">w kalendarzu</span>` : ""}</div>
+      <div class="meta">${vehicles.length > 1 && !state.vehicleId ? `<span class="chip">${h(d.vehicle.name)}</span>` : ""}<span class="note-ico">${h(when)}</span></div></div>
+      <div class="right"><small class="${cls}">${h(describe(d))}</small></div></button>`;
+  }).join("");
+  const costs = repo.listVehicleCosts(state.vehicleId).reverse().slice(0, 20).map((c) => `
+    <button class="tx" data-action="edit-vcost" data-id="${c.id}"><div class="tx-main"><div class="desc">${h(c.note || COST_KINDS[c.kind])}</div>
+      <div class="meta"><span class="chip">${displayDate(c.date).slice(0, 5)}</span><span class="chip ${KIND_CLASS[c.kind]}-chip">${COST_KINDS[c.kind]}</span>
+      ${c.odometer !== null ? `<span class="note-ico">${kmText(c.odometer)}</span>` : ""}${c.liters_x100 ? `<span class="note-ico">${fmtValue(c.liters_x100 / 100, 2)} l</span>` : ""}</div></div>
+      <div class="right"><b>${formatPln(c.amount)}</b>${vehicles.length > 1 && !state.vehicleId ? `<small class="muted">${h(vehicleName(c.vehicle_id))}</small>` : ""}</div></button>`).join("");
+  const alertBanner = sum.alerts.length
+    ? `<div class="banner static bad-banner">! ${sum.alerts.map((a) => `<b>${h(a.deadline.name)}</b> (${h(a.vehicle.name)}): ${h(describe(a))}`).join("<br>! ")}</div>` : "";
+  return `
+    ${chips}
+    ${alertBanner}
+    <div class="row-buttons"><button class="btn primary" data-action="add-vcost" data-kind="fuel">Tankowanie</button>
+      <button class="btn" data-action="add-vcost" data-kind="service">Serwis</button>
+      ${cand ? `<button class="btn" data-action="fuel-bank">Z banku (${cand})</button>` : ""}</div>
+    <div class="stats two">
+      <div class="stat"><small>Koszt w 12 mies.</small><b>${formatPln(sum.cost12m)}</b><small>średnio ${formatPln(Math.round(sum.cost12m / 12))}/mies.</small></div>
+      <div class="stat"><small>Koszt na km</small><b>${sum.costPerKm !== null ? formatPln(sum.costPerKm) : "—"}</b><small>${sum.costPerKm !== null ? `paliwo i serwis · ${kmText(sum.km12m)}` : "wpisuj przebieg"}</small></div>
+      <div class="stat"><small>Średnie spalanie</small><b>${sum.consumption !== null ? `${fmtValue(sum.consumption, 1)} l/100` : "—"}</b><small>${sum.consumption !== null ? "z tankowań do pełna" : "2 tankowania z litrami"}</small></div>
+      <div class="stat"><small>Alerty</small><b class="${sum.alerts.length ? "warn-text" : "pos"}">${sum.alerts.length}</b><small>30 dni / 1000 km</small></div>
+    </div>
+    <h2>Koszty – 12 miesięcy</h2>
+    <div class="card">${vehiclesChart(sum)}</div>
+    <h2>Alerty i terminy</h2>
+    <div class="card list">${deadlines || `<div class="empty small">Brak terminów. Dodaj OC, przegląd albo wymianę oleju.</div>`}</div>
+    <button class="btn" data-action="edit-deadline">+ Termin</button>
+    <h2>Koszty</h2>
+    <div class="card list">${costs || `<div class="empty small">Brak kosztów.</div>`}</div>
+    <div class="row-buttons"><button class="btn" data-action="edit-vehicle">+ Pojazd</button>
+      ${state.vehicleId || vehicles.length === 1 ? `<button class="btn" data-action="edit-vehicle" data-id="${state.vehicleId || vehicles[0].id}">Edytuj pojazd</button>` : ""}</div>`;
+}
+
+function vehicleOptions(selected) {
+  return state.repo.listVehicles().map((v) => `<option value="${v.id}" ${v.id === selected ? "selected" : ""}>${h(v.name)}</option>`).join("");
+}
+const defaultVehicle = () => state.vehicleId || state.repo.listVehicles()[0]?.id;
+const kmInput = (id, label, value) => `<label class="field">${label}<input id="${id}" type="number" inputmode="numeric" min="0" value="${value ?? ""}" placeholder="km"></label>`;
+const readKm = (id) => {
+  const text = $(`#${id}`).value.trim();
+  if (!text) return null;
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 0) throw new UserError("Przebieg podaj w pełnych kilometrach.");
+  return n;
+};
+
+function openVehicle(id) {
+  const v = (id && state.repo.listVehicles().find((x) => x.id === id)) || { name: "", kind: "car", plate: "", odometer: 0 };
+  const kinds = Object.entries(VEHICLE_KINDS).map(([k, label]) => `<option value="${k}" ${k === v.kind ? "selected" : ""}>${label}</option>`).join("");
+  openSheet(id ? "Pojazd" : "Nowy pojazd", `
+    <label class="field">Nazwa<input id="f-name" value="${h(v.name)}" placeholder="np. Skoda Octavia"></label>
+    <label class="field">Rodzaj<select id="f-kind">${kinds}</select></label>
+    <label class="field">Rejestracja<input id="f-plate" value="${h(v.plate)}"></label>
+    ${kmInput("f-km", "Aktualny przebieg (km)", v.odometer || "")}
+    ${sheetButtons("vehicle", id)}`);
+}
+
+function openVehicleCost(id, kind = "fuel") {
+  const c = (id && state.repo.listVehicleCosts().find((x) => x.id === id))
+    || { vehicle_id: defaultVehicle(), date: todayISO(), kind, amount: 0, odometer: null, liters_x100: null, note: "", transaction_id: null };
+  const kinds = Object.entries(COST_KINDS).map(([k, label]) => `<option value="${k}" ${k === c.kind ? "selected" : ""}>${label}</option>`).join("");
+  openSheet(id ? "Koszt pojazdu" : kind === "fuel" ? "Tankowanie" : "Serwis", `
+    <label class="field">Pojazd<select id="f-vehicle">${vehicleOptions(c.vehicle_id)}</select></label>
+    <label class="field">Data<input id="f-date" type="date" value="${h(c.date)}"></label>
+    <label class="field">Rodzaj<select id="f-kind">${kinds}</select></label>
+    ${amountField("f-amount", "Kwota (zł)", c.amount)}
+    ${kmInput("f-km", "Przebieg (km)", c.odometer)}
+    <label class="field">Litry<input id="f-liters" inputmode="decimal" value="${c.liters_x100 ? String(c.liters_x100 / 100).replace(".", ",") : ""}" placeholder="przy tankowaniu"></label>
+    <label class="field">Opis<input id="f-name" value="${h(c.note)}" placeholder="np. Orlen, wymiana klocków"></label>
+    <input type="hidden" id="f-tx" value="${c.transaction_id ?? ""}">
+    <p class="sub">Przebieg i litry przy tankowaniach do pełna pozwalają policzyć spalanie i koszt na km.</p>
+    ${sheetButtons("vcost", id)}`);
+}
+
+function openDeadline(id) {
+  const d = (id && state.repo.listDeadlines().find((x) => x.id === id))
+    || { vehicle_id: defaultVehicle(), name: "", due_date: todayISO(), due_km: null, repeat_months: 12, repeat_km: 0, amount: 0, planned_id: null };
+  const repeats = Object.entries(DEADLINE_REPEATS).map(([k, label]) => `<option value="${k}" ${Number(k) === d.repeat_months ? "selected" : ""}>${label}</option>`).join("");
+  openSheet(id ? "Termin" : "Nowy termin", `
+    <label class="field">Pojazd<select id="f-vehicle">${vehicleOptions(d.vehicle_id)}</select></label>
+    <label class="field">Co<input id="f-name" list="deadline-presets" value="${h(d.name)}" placeholder="np. OC, Przegląd techniczny">
+      <datalist id="deadline-presets">${DEADLINE_PRESETS.map((p) => `<option value="${p}">`).join("")}</datalist></label>
+    <label class="field">Data (opcjonalnie)<input id="f-date" type="date" value="${h(d.due_date)}"></label>
+    ${kmInput("f-km", "Przy przebiegu (opcjonalnie)", d.due_km)}
+    <label class="field">Powtarzaj<select id="f-repeat">${repeats}</select></label>
+    ${kmInput("f-rkm", "albo co (km)", d.repeat_km || "")}
+    ${amountField("f-amount", "Przewidywany koszt (zł)", d.amount)}
+    <input type="hidden" id="f-planned" value="${d.planned_id ?? ""}">
+    <p class="sub">Przypomnę 30 dni albo 1000 km wcześniej.</p>
+    ${sheetButtons("deadline", id)}`);
+}
+
+function openDeadlineActions(id) {
+  const s = vehicleSummary(state.repo, todayISO()).deadlines.find((x) => x.deadline.id === id);
+  if (!s) return;
+  const d = s.deadline;
+  openSheet(d.name, `
+    <p class="sub">${h(s.vehicle.name)} · ${h([d.due_date ? displayDate(d.due_date) : "", d.due_km !== null ? kmText(d.due_km) : ""].filter(Boolean).join(" / "))}<br>${h(describe(s))}
+      ${d.amount ? `<br>Przewidywany koszt: ${formatPln(d.amount)}` : ""}</p>
+    <div class="row-buttons"><button class="btn primary" data-action="deadline-done" data-id="${id}">Zrobione</button>
+      ${d.due_date && !d.planned_id ? `<button class="btn" data-action="deadline-planner" data-id="${id}">Do kalendarza płatności</button>` : ""}
+      <button class="btn" data-action="edit-deadline" data-id="${id}">Edytuj</button></div>`);
+}
+
+function openFuelCandidates() {
+  const list = candidates(state.repo, todayISO());
+  openSheet("Tankowania z banku", `
+    <p class="sub">Wydatki na stacjach paliw z ostatnich 90 dni, jeszcze nieprzypisane do pojazdu.</p>
+    <label class="field">Pojazd<select id="f-vehicle">${vehicleOptions(defaultVehicle())}</select></label>
+    <div class="card list">${list.map((t) => `<label class="check tx static"><input type="checkbox" class="fuel-pick" value="${t.id}" checked>
+      <span class="tx-main">${displayDate(t.date).slice(0, 5)} ${h(t.description)}</span><b>${formatPln(t.amount)}</b></label>`).join("")}</div>
+    <div class="row-buttons"><button class="btn primary" data-action="save-fuel-bank">Dodaj zaznaczone</button></div>`);
+}
+
+const saveVehicleItem = guarded(async (kind, id) => {
+  const repo = state.repo;
+  if (kind === "vehicle") {
+    const vid = repo.saveVehicle({ id, name: $("#f-name").value, kind: $("#f-kind").value, plate: $("#f-plate").value, odometer: readKm("f-km") || 0 });
+    if (!id && repo.listVehicles().length > 1) state.vehicleId = vid;
+  } else if (kind === "vcost") {
+    const ckind = $("#f-kind").value;
+    const liters = ckind === "fuel" && $("#f-liters").value.trim() ? parseDecimal($("#f-liters").value, 2, "litry") : null;
+    repo.saveVehicleCost({ id, vehicle_id: Number($("#f-vehicle").value), date: $("#f-date").value, kind: ckind,
+      amount: readAmount("f-amount", "kwota"), odometer: readKm("f-km"), liters_x100: liters, note: $("#f-name").value,
+      transaction_id: $("#f-tx").value ? Number($("#f-tx").value) : null });
+  } else if (kind === "deadline") {
+    repo.saveDeadline({ id, vehicle_id: Number($("#f-vehicle").value), name: $("#f-name").value, due_date: $("#f-date").value,
+      due_km: readKm("f-km"), repeat_months: Number($("#f-repeat").value), repeat_km: readKm("f-rkm") || 0,
+      amount: readAmount("f-amount", "koszt"), planned_id: $("#f-planned").value ? Number($("#f-planned").value) : null });
+  } else if (kind === "fuel-bank") {
+    const vid = Number($("#f-vehicle").value);
+    const picked = new Set([...document.querySelectorAll(".fuel-pick:checked")].map((x) => Number(x.value)));
+    const list = candidates(repo, todayISO()).filter((t) => picked.has(t.id));
+    repo.transaction(() => list.forEach((t) => repo.saveVehicleCost(vehicleFromTransaction(t, vid))));
+  }
+  await persist();
+  closeSheet();
+  render();
+  toast("Zapisano.", "good");
+});
+
+const deleteVehicleItem = guarded(async (kind, id) => {
+  const msg = { vehicle: "Usunąć pojazd razem z kosztami i terminami?", vcost: "Usunąć ten koszt?", deadline: "Usunąć ten termin?" }[kind];
+  if (!confirm(msg)) return;
+  if (kind === "vehicle") { state.repo.deleteVehicle(id); state.vehicleId = null; }
+  else if (kind === "vcost") state.repo.deleteVehicleCost(id);
+  else state.repo.deleteDeadline(id);
+  await persist();
+  closeSheet();
+  render();
+});
+
+const deadlineAction = guarded(async (action, id) => {
+  const d = state.repo.listDeadlines().find((x) => x.id === id);
+  if (!d) return;
+  if (action === "done") {
+    const next = markDone(state.repo, d);
+    toast(next ? "Zrobione – ustawiono następny termin." : "Zrobione.", "good");
+  } else {
+    addToPlanner(state.repo, d);
+    toast("Dodano do Kalendarza płatności.", "good");
+  }
+  await persist();
+  closeSheet();
+  render();
+});
+
+// ------------------------------------------------------------------ umowy
+function renderContracts() {
+  const today = todayISO();
+  const sum = summarizeContracts(state.repo.listContracts(), today);
+  if (!sum.statuses.length) {
+    return `<div class="card empty"><p>Dodaj umowy na internet, telefon, prąd, ubezpieczenia i gwarancje sprzętu.
+      Aplikacja przypomni, do kiedy wypowiedzieć umowę, żeby nie przedłużyła się sama.</p>
+      <button class="btn primary" data-action="edit-contract">+ Umowa</button></div>`;
+  }
+  const banner = sum.alerts.length ? `<div class="banner static bad-banner">${sum.alerts.map((s) => s.state === "notice"
+    ? `⚠ <b>${h(s.contract.name)}</b>: wypowiedz do <b>${displayDate(s.notice)}</b> (za ${daysBetween(today, s.notice)} dni)`
+    : `⚠ <b>${h(s.contract.name)}</b>: ${s.contract.kind === "warranty" ? "gwarancja" : "umowa"} kończy się ${displayDate(s.end)}`).join("<br>")}</div>` : "";
+  const rows = sum.statuses.map((s) => {
+    const c = s.contract;
+    const cls = s.needsAttention ? "warn-text" : s.state === "expired" || s.state === "late" ? "muted" : "pos";
+    return `<button class="tx" data-action="edit-contract" data-id="${c.id}"><div class="tx-main">
+      <div class="desc ${s.state === "expired" ? "muted" : ""}">${h(c.name)}${c.document ? " 📎" : ""}</div>
+      <div class="meta"><span class="chip">${CONTRACT_KINDS[c.kind] || "Inne"}</span>${c.provider ? `<span class="note-ico">${h(c.provider)}</span>` : ""}
+        <span class="note-ico">${s.end ? `do ${displayDate(s.end)}` : "bezterminowo"}</span>${s.notice && s.active && s.state !== "late" ? `<span class="note-ico">wyp. do ${displayDate(s.notice)}</span>` : ""}</div></div>
+      <div class="right">${c.amount ? `<b>${formatPln(c.amount)}</b>` : ""}<small class="${cls}">${s.label}</small></div></button>`;
+  }).join("");
+  const n = sum.nextNotice;
+  return `
+    ${banner}
+    <div class="stats two">
+      <div class="stat"><small>Aktywne umowy</small><b>${sum.active.length}</b><small>wszystkich: ${sum.statuses.length}</small></div>
+      <div class="stat"><small>Koszt miesięczny</small><b class="pos">${formatPln(sum.monthly)}</b><small>${formatPln(sum.monthly * 12)} rocznie</small></div>
+      <div class="stat"><small>Najbliższe wypowiedzenie</small><b class="${n && daysBetween(today, n.notice) <= 30 ? "warn-text" : ""}">${n ? displayDate(n.notice) : "—"}</b><small>${n ? h(n.contract.name) : "brak"}</small></div>
+      <div class="stat"><small>Alerty</small><b class="${sum.alerts.length ? "warn-text" : "pos"}">${sum.alerts.length}</b><small>w ciągu 30 dni</small></div>
+    </div>
+    <h2>Umowy</h2>
+    <div class="card list">${rows}</div>
+    <button class="btn primary" data-action="edit-contract">+ Umowa</button>
+    <p class="sub center">„Wypowiedzenie do” = koniec umowy minus okres wypowiedzenia. Plik umowy otworzysz w programie na komputerze.</p>`;
+}
+
+function openContract(id) {
+  const today = todayISO();
+  const c = (id && state.repo.listContracts().find((x) => x.id === id))
+    || { name: "", kind: "internet", provider: "", start_date: "", end_date: addMonths(today, 12), notice_months: 1, renew_months: 0, amount: 0, document: "", note: "", planned_id: null };
+  const kinds = Object.entries(CONTRACT_KINDS).map(([k, label]) => `<option value="${k}" ${k === c.kind ? "selected" : ""}>${label}</option>`).join("");
+  const renew = Object.entries(RENEW_LABELS).map(([k, label]) => `<option value="${k}" ${Number(k) === c.renew_months ? "selected" : ""}>${label}</option>`).join("");
+  openSheet(id ? "Umowa" : "Nowa umowa", `
+    <label class="field">Nazwa<input id="f-name" value="${h(c.name)}" placeholder="np. Internet + TV, Gwarancja – pralka"></label>
+    <label class="field">Rodzaj<select id="f-kind">${kinds}</select></label>
+    <label class="field">Firma<input id="f-provider" value="${h(c.provider)}"></label>
+    <label class="field">Początek (opcjonalnie)<input id="f-start" type="date" value="${h(c.start_date)}"></label>
+    <label class="field">Koniec / gwarancja do (puste = bezterminowo)<input id="f-end" type="date" value="${h(c.end_date)}"></label>
+    <label class="field">Okres wypowiedzenia (miesiące)<input id="f-notice" type="number" inputmode="numeric" min="0" max="12" value="${c.notice_months}"></label>
+    <label class="field">Przedłuża się sama<select id="f-renew">${renew}</select></label>
+    ${amountField("f-amount", "Koszt miesięczny (zł)", c.amount)}
+    <label class="field">Notatka<input id="f-note" value="${h(c.note)}"></label>
+    ${c.document ? `<p class="sub">Plik umowy: ${h(c.document)}</p>` : ""}
+    <input type="hidden" id="f-doc" value="${h(c.document)}"><input type="hidden" id="f-planned" value="${c.planned_id ?? ""}">
+    ${id && c.amount && !c.planned_id ? `<button class="btn" data-action="contract-planner" data-id="${id}">Do kalendarza płatności</button>` : ""}
+    ${sheetButtons("contract", id)}`);
+}
+
+const contractFromForm = (id) => {
+  const notice = Number($("#f-notice").value || 0);
+  if (!Number.isInteger(notice)) throw new UserError("Okres wypowiedzenia podaj w pełnych miesiącach.");
+  return { id, name: $("#f-name").value, kind: $("#f-kind").value, provider: $("#f-provider").value, start_date: $("#f-start").value,
+    end_date: $("#f-end").value, notice_months: notice, renew_months: Number($("#f-renew").value), amount: readAmount("f-amount", "koszt"),
+    document: $("#f-doc").value, note: $("#f-note").value, planned_id: $("#f-planned").value ? Number($("#f-planned").value) : null };
+};
+
+const saveContract = guarded(async (id) => {
+  state.repo.saveContract(contractFromForm(id));
+  await persist();
+  closeSheet();
+  render();
+  toast("Zapisano.", "good");
+});
+
+const deleteContract = guarded(async (id) => {
+  if (!confirm("Usunąć tę umowę?")) return;
+  state.repo.deleteContract(id);
+  await persist();
+  closeSheet();
+  render();
+});
+
+const contractToPlanner = guarded(async (id) => {
+  state.repo.saveContract(contractFromForm(id));
+  addContractToPlanner(state.repo, state.repo.listContracts().find((x) => x.id === id), todayISO());
+  await persist();
+  closeSheet();
+  render();
+  toast("Dodano do Kalendarza płatności.", "good");
+});
 
 // ------------------------------------------------------- konta i kredyty
 const MONTHS_LOCATIVE = ["styczniu", "lutym", "marcu", "kwietniu", "maju", "czerwcu", "lipcu",
@@ -470,6 +1264,9 @@ function openTransaction(id) {
       <label class="check"><input type="checkbox" id="tx-rule"> Zapamiętaj regułę dla podobnych transakcji</label>
       <label class="field" id="rule-box" hidden>Słowo w opisie<input id="tx-keyword" value="${h(keyword)}" autocapitalize="characters"></label>`}
     <label class="field">Notatka<textarea id="tx-note" rows="2">${h(t.note)}</textarea></label>
+    ${t.amount < 0 ? (state.repo.sharedTransactionIds().has(t.id)
+      ? `<p class="sub">✓ Wspólny wydatek – zmienisz go w Więcej → Wspólne wydatki.</p>`
+      : `<button class="btn" data-action="mark-shared" data-id="${t.id}">Wspólny wydatek (z: ${h(state.repo.sharedConfig().partnerName)})</button>`) : ""}
     <div class="row-buttons">
       <button class="btn danger" data-action="tx-delete" data-id="${t.id}">Usuń</button>
       <button class="btn primary" data-action="tx-save" data-id="${t.id}">Zapisz</button>
@@ -695,6 +1492,21 @@ function renderMore() {
     <div class="card list">
       <button class="cat-row" data-action="go" data-view="accounts"><div class="cat-line"><span><b>Konta i kredyty</b></span><span class="cat-link">›</span></div>
         <div class="sub">Wartość netto, plan spłaty długów, cele oszczędnościowe</div></button>
+      <button class="cat-row" data-action="go" data-view="planner"><div class="cat-line"><span><b>Kalendarz płatności</b></span><span class="cat-link">›</span></div>
+        <div class="sub">Raty i rachunki w kalendarzu, przypomnienia o terminach</div></button>
+      <button class="cat-row" data-action="go" data-view="cashflow"><div class="cat-line"><span><b>Cashflow</b></span><span class="cat-link">›</span></div>
+        <div class="sub">Prognoza salda kont na kolejne miesiące, ostrzeżenie przed debetem</div></button>
+      <button class="cat-row" data-action="go" data-view="shared"><div class="cat-line"><span><b>Wspólne wydatki</b></span><span class="cat-link">›</span></div>
+        <div class="sub">Kto ile zapłacił, kto komu ile oddaje, rozliczenia</div></button>
+    </div>
+    <h2>Dom</h2>
+    <div class="card list">
+      <button class="cat-row" data-action="go" data-view="media"><div class="cat-line"><span><b>Media</b></span><span class="cat-link">›</span></div>
+        <div class="sub">Odczyty liczników prądu, gazu i wody, zużycie i koszt</div></button>
+      <button class="cat-row" data-action="go" data-view="vehicles"><div class="cat-line"><span><b>Pojazdy</b></span><span class="cat-link">›</span></div>
+        <div class="sub">Tankowania, serwis, spalanie, terminy OC i przeglądu</div></button>
+      <button class="cat-row" data-action="go" data-view="contracts"><div class="cat-line"><span><b>Umowy i dokumenty</b></span><span class="cat-link">›</span></div>
+        <div class="sub">Koniec umowy, termin wypowiedzenia, gwarancje</div></button>
     </div>
     <h2>Synchronizacja z komputerem</h2>
     <div class="card">
@@ -859,6 +1671,29 @@ window.addEventListener("popstate", () => { if (!$("#sheet").hidden) hideSheet()
 
 // ---------------------------------------------------------------- events
 function bindView() {
+  const cfStart = $("#cf-start");
+  if (cfStart) {
+    cfStart.addEventListener("change", () => {
+      const value = parseUserAmount(cfStart.value);
+      if (value === null) { toast("Niepoprawne saldo.", "bad"); return; }
+      state.cashflow.start = value;
+      render();
+    });
+    const threshold = $("#cf-threshold");
+    threshold.addEventListener("change", () => {
+      const value = parseUserAmount(threshold.value || "0");
+      if (value === null) { toast("Niepoprawny próg.", "bad"); return; }
+      state.cashflow.threshold = value;
+      localStorage.setItem("cashflow.threshold", String(value));
+      render();
+    });
+    const horizon = $("#cf-horizon");
+    horizon.addEventListener("change", () => {
+      state.cashflow.horizon = Number(horizon.value);
+      localStorage.setItem("cashflow.horizon", horizon.value);
+      render();
+    });
+  }
   const strategy = $("#plan-strategy");
   if (strategy) {
     strategy.addEventListener("change", () => { state.plan.strategy = strategy.value; render(); });
@@ -956,6 +1791,51 @@ function onClick(event) {
     case "del-loan": deleteWealth("loan", id); break;
     case "del-goal": deleteWealth("goal", id); break;
     case "install": install(); break;
+    case "edit-shared": openShared(id || null); break;
+    case "edit-contract": openContract(id || null); break;
+    case "save-contract": saveContract(id || null); break;
+    case "del-contract": deleteContract(id); break;
+    case "contract-planner": contractToPlanner(id); break;
+    case "pick-vehicle": state.vehicleId = id || null; render(); break;
+    case "edit-vehicle": openVehicle(id || null); break;
+    case "add-vcost": openVehicleCost(null, el.dataset.kind); break;
+    case "edit-vcost": openVehicleCost(id); break;
+    case "edit-deadline": openDeadline(id || null); break;
+    case "deadline": openDeadlineActions(id); break;
+    case "deadline-done": deadlineAction("done", id); break;
+    case "deadline-planner": deadlineAction("planner", id); break;
+    case "fuel-bank": openFuelCandidates(); break;
+    case "save-vehicle": saveVehicleItem("vehicle", id || null); break;
+    case "save-vcost": saveVehicleItem("vcost", id || null); break;
+    case "save-deadline": saveVehicleItem("deadline", id || null); break;
+    case "save-fuel-bank": saveVehicleItem("fuel-bank", null); break;
+    case "del-vehicle": deleteVehicleItem("vehicle", id); break;
+    case "del-vcost": deleteVehicleItem("vcost", id); break;
+    case "del-deadline": deleteVehicleItem("deadline", id); break;
+    case "pick-meter": state.meterId = id; render(); break;
+    case "edit-meter": openMeter(id || null); break;
+    case "edit-reading": openReading(id || null); break;
+    case "save-meter": saveMediaItem("meter", id || null); break;
+    case "save-reading": saveMediaItem("reading", id || null); break;
+    case "del-meter": deleteMediaItem("meter", id); break;
+    case "del-reading": deleteMediaItem("reading", id); break;
+    case "edit-settlement": openSettlement(id || null); break;
+    case "shared-config": openSharedConfig(); break;
+    case "save-shared": saveSharedItem("shared", id || null); break;
+    case "save-settlement": saveSharedItem("settlement", id || null); break;
+    case "save-shared-config": saveSharedItem("config", null); break;
+    case "del-shared": deleteSharedItem("shared", id); break;
+    case "del-settlement": deleteSharedItem("settlement", id); break;
+    case "settle": settleNow(); break;
+    case "mark-shared": markShared(id); break;
+    case "cf-accounts": state.cashflow.start = null; render(); break;
+    case "planner-day": state.plannerDay = state.plannerDay === el.dataset.day ? null : el.dataset.day; render(); break;
+    case "occ": openOccurrence(id, el.dataset.due); break;
+    case "edit-planned": openPlanned(id || null); break;
+    case "save-planned": savePlanned(id || null); break;
+    case "del-planned": deletePlanned(id); break;
+    case "paid": setPaid(id, el.dataset.due, true); break;
+    case "unpaid": setPaid(id, el.dataset.due, false); break;
     default: break;
   }
 }

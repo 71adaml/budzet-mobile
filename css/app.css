@@ -230,3 +230,62 @@ table.months tr.current { background: var(--accent-soft); }
 .plan-steps { margin: 8px 0; padding-left: 22px; font-size: 14px; }
 .plan-steps li { margin: 3px 0; }
 .ok-note { background: var(--accent-soft); margin: 8px 0 0; }
+
+/* Kalendarz płatności (1.6.0) */
+.banner.static { cursor: default; font-weight: 400; }
+.banner.soft { background: var(--accent-soft); color: var(--text); font-weight: 500; }
+.up-card { display: block; width: 100%; text-align: left; border: 0; padding: 12px 14px; color: inherit; font: inherit; }
+.up-card .cat-line { margin-bottom: 4px; }
+.up-row small { display: inline-block; min-width: 44px; color: var(--muted); }
+.cal { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; padding: 10px; }
+.cal-head { text-align: center; font-size: 11px; color: var(--muted); padding-bottom: 2px; }
+.cal-day {
+  aspect-ratio: 1 / 1.05; border: 0; border-radius: 10px; background: var(--bg); color: var(--text);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  font: inherit; font-size: 14px; padding: 0; cursor: pointer; min-width: 0;
+}
+.cal-day.has { font-weight: 600; }
+.cal-day.today { box-shadow: inset 0 0 0 2px var(--accent); color: var(--accent); }
+.cal-day.sel { background: var(--accent); color: #fff; }
+.cal-day .dots { display: flex; gap: 2px; height: 6px; }
+.dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.dot.paid { background: var(--pos); }
+.dot.remind, .dot.today { background: var(--warn); }
+.dot.overdue { background: var(--neg); }
+.cal-day.sel .dot { box-shadow: 0 0 0 1px #fff; }
+.legend .dot { margin-left: 6px; }
+.stat small + b + small { margin-top: 1px; }
+
+/* Cashflow (1.7.0) */
+.cf-chart { width: 100%; height: auto; display: block; overflow: visible; }
+.cf-chart polyline { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.cf-chart .limit { stroke: var(--neg); stroke-width: 1.5; stroke-dasharray: 5 4; vector-effect: non-scaling-stroke; }
+.cf-chart .grid { stroke: var(--line); stroke-width: 1; }
+.cf-chart .zero { stroke: var(--muted); stroke-width: 1; }
+.cf-chart text { font-size: 10px; fill: var(--muted); text-anchor: middle; }
+.legend .limit-key { display: inline-block; width: 14px; height: 0; border-radius: 0; border-top: 2px dashed var(--neg); margin-left: 6px; }
+.banner.bad-banner { background: color-mix(in srgb, var(--neg) 14%, var(--card)); }
+.banner.ok-banner { background: var(--accent-soft); }
+
+/* Wspólne wydatki (1.8.0) */
+.balance-card { display: grid; gap: 6px; }
+.balance-card b { font-size: 20px; letter-spacing: -.02em; }
+.tx .right { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; }
+.tx .right small { font-size: 12px; }
+.meter-chips { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 10px; scrollbar-width: none; }
+.meter-chip { flex: 0 0 auto; min-width: 128px; text-align: left; display: grid; gap: 1px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 8px 12px; color: var(--text); cursor: pointer; }
+.meter-chip.active { border: 2px solid var(--accent); padding: 7px 11px; }
+.meter-chip small { font-size: 12px; color: var(--muted); }
+.meter-chip small.warn-text { color: #b45309; }
+.meter-chip.add { min-width: 0; place-content: center; color: var(--accent); font-weight: 600; }
+.btn.wide { width: 100%; margin-bottom: 10px; }
+.media-chart { height: 140px; }
+.media-chart .bars span { width: 60%; }
+.meter-chip.small { min-width: 0; }
+.vehicle-chart .col { justify-content: flex-end; }
+.vehicle-chart .stack { width: 60%; display: flex; flex-direction: column-reverse; border-radius: 3px 3px 0 0; overflow: hidden; min-height: 1px; margin-top: auto; }
+.k-fuel { background: var(--accent); }
+.k-service { background: var(--exp-bar); }
+.k-ins { background: #6366f1; }
+.k-other { background: #94a3b8; }
+.chip.k-fuel-chip, .chip.k-service-chip, .chip.k-ins-chip, .chip.k-other-chip { background: var(--chip); }

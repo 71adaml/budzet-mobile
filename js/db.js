@@ -73,12 +73,107 @@ CREATE TABLE IF NOT EXISTS loans (
     rate_bp INTEGER NOT NULL DEFAULT 0,
     end_date TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS planned_payments (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    amount INTEGER NOT NULL DEFAULT 0,
+    due_date TEXT NOT NULL,
+    repeat_months INTEGER NOT NULL DEFAULT 1,
+    remind_days INTEGER NOT NULL DEFAULT 1,
+    keyword TEXT NOT NULL DEFAULT '',
+    end_date TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS planned_paid (
+    payment_id INTEGER NOT NULL REFERENCES planned_payments(id) ON DELETE CASCADE,
+    due_date TEXT NOT NULL,
+    paid_on TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (payment_id, due_date)
+);
+CREATE TABLE IF NOT EXISTS shared_expenses (
+    id INTEGER PRIMARY KEY,
+    date TEXT NOT NULL,
+    description TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    paid_by TEXT NOT NULL DEFAULT 'me',
+    my_share INTEGER NOT NULL DEFAULT 50,
+    transaction_id INTEGER UNIQUE REFERENCES transactions(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS shared_settlements (
+    id INTEGER PRIMARY KEY,
+    date TEXT NOT NULL,
+    amount INTEGER NOT NULL,
+    paid_by TEXT NOT NULL DEFAULT 'partner',
+    note TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS shared_config (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS goals (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
     target INTEGER NOT NULL DEFAULT 0,
     saved INTEGER NOT NULL DEFAULT 0,
     deadline TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS meters (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'electricity',
+    unit TEXT NOT NULL DEFAULT 'kWh',
+    price_x10000 INTEGER NOT NULL DEFAULT 0,
+    fixed_monthly INTEGER NOT NULL DEFAULT 0,
+    keyword TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS meter_readings (
+    id INTEGER PRIMARY KEY,
+    meter_id INTEGER NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+    date TEXT NOT NULL,
+    value_milli INTEGER NOT NULL,
+    UNIQUE (meter_id, date)
+);
+CREATE TABLE IF NOT EXISTS vehicles (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'car',
+    plate TEXT NOT NULL DEFAULT '',
+    odometer INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS vehicle_costs (
+    id INTEGER PRIMARY KEY,
+    vehicle_id INTEGER NOT NULL REFERENCES vehicles(id) ON DELETE CASCADE,
+    date TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'fuel',
+    amount INTEGER NOT NULL,
+    odometer INTEGER,
+    liters_x100 INTEGER,
+    note TEXT NOT NULL DEFAULT '',
+    transaction_id INTEGER UNIQUE REFERENCES transactions(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS vehicle_deadlines (
+    id INTEGER PRIMARY KEY,
+    vehicle_id INTEGER NOT NULL REFERENCES vehicles(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    due_date TEXT NOT NULL DEFAULT '',
+    due_km INTEGER,
+    repeat_months INTEGER NOT NULL DEFAULT 0,
+    repeat_km INTEGER NOT NULL DEFAULT 0,
+    amount INTEGER NOT NULL DEFAULT 0,
+    planned_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS contracts (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'internet',
+    provider TEXT NOT NULL DEFAULT '',
+    start_date TEXT NOT NULL DEFAULT '',
+    end_date TEXT NOT NULL DEFAULT '',
+    notice_months INTEGER NOT NULL DEFAULT 1,
+    renew_months INTEGER NOT NULL DEFAULT 0,
+    amount INTEGER NOT NULL DEFAULT 0,
+    document TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    planned_id INTEGER
 );
 -- Pozycje do sum: transakcje niepodzielone oraz części transakcji podzielonych.
 CREATE VIEW IF NOT EXISTS entries AS
@@ -452,6 +547,15 @@ export class Repository {
        GROUP BY t.category_id ORDER BY total DESC`, [start, end]);
   }
 
+  /** Przychody (bez przelewów własnych) zsumowane po dniach: [{date, total}]. */
+  incomeDays(start, end) {
+    return this.all(
+      `SELECT t.date, SUM(t.amount) AS total
+       FROM entries t LEFT JOIN categories c ON c.id = t.category_id
+       WHERE ${IN_SPAN} AND ${NOT_TRANSFER} AND ${INCOME_ROW}
+       GROUP BY t.date ORDER BY t.date`, [start, end]);
+  }
+
   /** { 'RRRR-MM': liczba operacji z wyciągu } – wszystkie, łącznie z przelewami własnymi. */
   countByMonth(months) {
     if (!months.length) return {};
@@ -576,4 +680,272 @@ export class Repository {
   }
 
   deleteGoal(id) { this.run("DELETE FROM goals WHERE id = ?", [id]); }
+
+  // ------------------------------------------------------ planer płatności
+  listPlanned() {
+    return this.all("SELECT * FROM planned_payments ORDER BY due_date, name COLLATE NOCASE");
+  }
+
+  savePlanned({ id = null, name, amount = 0, due_date, repeat_months = 1, remind_days = 1, keyword = "", end_date = "" }) {
+    name = String(name || "").trim();
+    if (!name) throw new UserError("Podaj nazwę płatności.");
+    if (amount < 0) throw new UserError("Kwota nie może być ujemna.");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(due_date || "")) throw new UserError("Podaj termin płatności.");
+    if (![0, 1, 2, 3, 6, 12].includes(repeat_months)) throw new UserError("Nieobsługiwany cykl płatności.");
+    if (!(remind_days >= 0 && remind_days <= 30)) throw new UserError("Przypomnienie: od 0 do 30 dni przed terminem.");
+    if (end_date && end_date < due_date) throw new UserError("Ostatni termin nie może być przed pierwszym.");
+    const values = [name, amount, due_date, repeat_months, remind_days, String(keyword || "").trim(), end_date || ""];
+    if (id) {
+      this.run(`UPDATE planned_payments SET name = ?, amount = ?, due_date = ?, repeat_months = ?,
+        remind_days = ?, keyword = ?, end_date = ? WHERE id = ?`, [...values, id]);
+      return id;
+    }
+    this.run(`INSERT INTO planned_payments(name, amount, due_date, repeat_months, remind_days, keyword, end_date)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`, values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deletePlanned(id) {
+    this.transaction(() => {
+      this.run("DELETE FROM planned_paid WHERE payment_id = ?", [id]);
+      this.run("DELETE FROM planned_payments WHERE id = ?", [id]);
+    });
+  }
+
+  /** Map "id|termin" -> dzień zapłaty dla terminów odhaczonych ręcznie. */
+  plannedPaid() {
+    const result = new Map();
+    for (const r of this.all("SELECT payment_id, due_date, paid_on FROM planned_paid")) {
+      result.set(`${r.payment_id}|${r.due_date}`, r.paid_on || r.due_date);
+    }
+    return result;
+  }
+
+  setPlannedPaid(paymentId, due, paidOn) {
+    if (paidOn) {
+      this.run("INSERT OR REPLACE INTO planned_paid(payment_id, due_date, paid_on) VALUES (?, ?, ?)", [paymentId, due, paidOn]);
+    } else {
+      this.run("DELETE FROM planned_paid WHERE payment_id = ? AND due_date = ?", [paymentId, due]);
+    }
+  }
+
+  /** Wydatki (bez przelewów własnych) z zakresu dat: {id, date, description, amount > 0}. */
+  expenseRows(start, end) {
+    return this.all(`SELECT t.id, t.date, t.description, -t.amount AS amount
+      FROM transactions t LEFT JOIN categories c ON c.id = t.category_id
+      WHERE t.amount < 0 AND t.date >= ? AND t.date <= ? AND COALESCE(c.is_transfer, 0) = 0
+      ORDER BY t.date, t.id`, [start, end]);
+  }
+
+  // ------------------------------------------------------- wspólne wydatki
+  sharedConfig() {
+    const config = { me_name: "Ja", partner_name: "Druga osoba", my_share: "50" };
+    for (const r of this.all("SELECT key, value FROM shared_config")) config[r.key] = r.value;
+    return { meName: config.me_name, partnerName: config.partner_name, myShare: Number(config.my_share) };
+  }
+
+  setSharedConfig(meName, partnerName, myShare) {
+    if (!(Number.isInteger(myShare) && myShare >= 0 && myShare <= 100)) throw new UserError("Udział musi być od 0 do 100%.");
+    const values = { me_name: String(meName || "").trim() || "Ja", partner_name: String(partnerName || "").trim() || "Druga osoba", my_share: String(myShare) };
+    this.transaction(() => {
+      for (const [k, v] of Object.entries(values)) this.run("INSERT OR REPLACE INTO shared_config(key, value) VALUES (?, ?)", [k, v]);
+    });
+  }
+
+  listShared(start = null, end = null) {
+    return start
+      ? this.all("SELECT * FROM shared_expenses WHERE date BETWEEN ? AND ? ORDER BY date DESC, id DESC", [start, end])
+      : this.all("SELECT * FROM shared_expenses ORDER BY date DESC, id DESC");
+  }
+
+  saveShared({ id = null, date, description, amount, paid_by = "me", my_share = 50, transaction_id = null }) {
+    description = String(description || "").trim();
+    if (!description) throw new UserError("Podaj opis wydatku.");
+    if (!(amount > 0)) throw new UserError("Kwota musi być większa od zera.");
+    if (!["me", "partner"].includes(paid_by)) throw new UserError("Nieznana osoba.");
+    if (!(Number.isInteger(my_share) && my_share >= 0 && my_share <= 100)) throw new UserError("Udział musi być od 0 do 100%.");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) throw new UserError("Podaj datę.");
+    const values = [date, description, amount, paid_by, my_share, transaction_id];
+    if (id) {
+      this.run(`UPDATE shared_expenses SET date = ?, description = ?, amount = ?, paid_by = ?, my_share = ?,
+        transaction_id = ? WHERE id = ?`, [...values, id]);
+      return id;
+    }
+    this.run(`INSERT INTO shared_expenses(date, description, amount, paid_by, my_share, transaction_id)
+      VALUES (?, ?, ?, ?, ?, ?)`, values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteShared(id) { this.run("DELETE FROM shared_expenses WHERE id = ?", [id]); }
+
+  sharedTransactionIds() {
+    return new Set(this.all("SELECT transaction_id FROM shared_expenses WHERE transaction_id IS NOT NULL").map((r) => r.transaction_id));
+  }
+
+  listSettlements() {
+    return this.all("SELECT * FROM shared_settlements ORDER BY date DESC, id DESC");
+  }
+
+  saveSettlement({ id = null, date, amount, paid_by = "partner", note = "" }) {
+    if (!(amount > 0)) throw new UserError("Kwota musi być większa od zera.");
+    if (!["me", "partner"].includes(paid_by)) throw new UserError("Nieznana osoba.");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) throw new UserError("Podaj datę.");
+    const values = [date, amount, paid_by, String(note || "").trim()];
+    if (id) {
+      this.run("UPDATE shared_settlements SET date = ?, amount = ?, paid_by = ?, note = ? WHERE id = ?", [...values, id]);
+      return id;
+    }
+    this.run("INSERT INTO shared_settlements(date, amount, paid_by, note) VALUES (?, ?, ?, ?)", values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteSettlement(id) { this.run("DELETE FROM shared_settlements WHERE id = ?", [id]); }
+
+  // ------------------------------------------------------------------ media
+  listMeters() { return this.all("SELECT * FROM meters ORDER BY id"); }
+
+  saveMeter({ id = null, name, kind = "electricity", unit = "", price_x10000 = 0, fixed_monthly = 0, keyword = "" }) {
+    name = String(name || "").trim();
+    if (!name) throw new UserError("Podaj nazwę licznika.");
+    if (price_x10000 < 0 || fixed_monthly < 0) throw new UserError("Cena i opłaty stałe nie mogą być ujemne.");
+    const values = [name, kind, String(unit || "").trim(), Math.round(price_x10000), Math.round(fixed_monthly), String(keyword || "").trim()];
+    if (id) {
+      this.run("UPDATE meters SET name = ?, kind = ?, unit = ?, price_x10000 = ?, fixed_monthly = ?, keyword = ? WHERE id = ?", [...values, id]);
+      return id;
+    }
+    this.run("INSERT INTO meters(name, kind, unit, price_x10000, fixed_monthly, keyword) VALUES (?, ?, ?, ?, ?, ?)", values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteMeter(id) {
+    this.transaction(() => {
+      this.run("DELETE FROM meter_readings WHERE meter_id = ?", [id]);
+      this.run("DELETE FROM meters WHERE id = ?", [id]);
+    });
+  }
+
+  listReadings(meterId) {
+    return this.all("SELECT * FROM meter_readings WHERE meter_id = ? ORDER BY date", [meterId]);
+  }
+
+  /** Zapisuje odczyt; stan licznika nie może maleć w czasie. */
+  saveReading({ id = null, meter_id, date, value_milli }) {
+    value_milli = Math.round(value_milli);
+    if (!(value_milli >= 0)) throw new UserError("Stan licznika nie może być ujemny.");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) throw new UserError("Podaj datę.");
+    const others = this.listReadings(meter_id).filter((r) => r.id !== id);
+    if (others.some((r) => r.date === date)) throw new UserError("Ten dzień ma już odczyt – popraw istniejący.");
+    const before = others.filter((r) => r.date < date), after = others.filter((r) => r.date > date);
+    const show = (r) => `${r.value_milli / 1000} z ${r.date.slice(8, 10)}.${r.date.slice(5, 7)}.${r.date.slice(0, 4)}`;
+    if (before.length && value_milli < before[before.length - 1].value_milli) throw new UserError(`Stan mniejszy niż w poprzednim odczycie (${show(before[before.length - 1])}).`);
+    if (after.length && value_milli > after[0].value_milli) throw new UserError(`Stan większy niż w następnym odczycie (${show(after[0])}).`);
+    if (id) {
+      this.run("UPDATE meter_readings SET meter_id = ?, date = ?, value_milli = ? WHERE id = ?", [meter_id, date, value_milli, id]);
+      return id;
+    }
+    this.run("INSERT INTO meter_readings(meter_id, date, value_milli) VALUES (?, ?, ?)", [meter_id, date, value_milli]);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteReading(id) { this.run("DELETE FROM meter_readings WHERE id = ?", [id]); }
+
+  // ---------------------------------------------------------------- pojazdy
+  listVehicles() { return this.all("SELECT * FROM vehicles ORDER BY id"); }
+
+  saveVehicle({ id = null, name, kind = "car", plate = "", odometer = 0 }) {
+    name = String(name || "").trim();
+    if (!name) throw new UserError("Podaj nazwę pojazdu.");
+    if (!(odometer >= 0)) throw new UserError("Przebieg nie może być ujemny.");
+    const values = [name, kind, String(plate || "").trim().toUpperCase(), Math.round(odometer)];
+    if (id) {
+      this.run("UPDATE vehicles SET name = ?, kind = ?, plate = ?, odometer = ? WHERE id = ?", [...values, id]);
+      return id;
+    }
+    this.run("INSERT INTO vehicles(name, kind, plate, odometer) VALUES (?, ?, ?, ?)", values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteVehicle(id) {
+    this.transaction(() => {
+      this.run("DELETE FROM vehicle_costs WHERE vehicle_id = ?", [id]);
+      this.run("DELETE FROM vehicle_deadlines WHERE vehicle_id = ?", [id]);
+      this.run("DELETE FROM vehicles WHERE id = ?", [id]);
+    });
+  }
+
+  listVehicleCosts(vehicleId = null) {
+    return vehicleId
+      ? this.all("SELECT * FROM vehicle_costs WHERE vehicle_id = ? ORDER BY date, id", [vehicleId])
+      : this.all("SELECT * FROM vehicle_costs ORDER BY date, id");
+  }
+
+  saveVehicleCost({ id = null, vehicle_id, date, kind = "fuel", amount, odometer = null, liters_x100 = null, note = "", transaction_id = null }) {
+    if (!(amount > 0)) throw new UserError("Kwota musi być większa od zera.");
+    if (odometer !== null && !(odometer >= 0)) throw new UserError("Przebieg nie może być ujemny.");
+    if (liters_x100 !== null && !(liters_x100 >= 0)) throw new UserError("Litry nie mogą być ujemne.");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date || "")) throw new UserError("Podaj datę.");
+    const values = [vehicle_id, date, kind, amount, odometer, liters_x100 || null, String(note || "").trim(), transaction_id];
+    if (id) {
+      this.run(`UPDATE vehicle_costs SET vehicle_id = ?, date = ?, kind = ?, amount = ?, odometer = ?, liters_x100 = ?,
+        note = ?, transaction_id = ? WHERE id = ?`, [...values, id]);
+      return id;
+    }
+    this.run(`INSERT INTO vehicle_costs(vehicle_id, date, kind, amount, odometer, liters_x100, note, transaction_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteVehicleCost(id) { this.run("DELETE FROM vehicle_costs WHERE id = ?", [id]); }
+
+  vehicleTransactionIds() {
+    return new Set(this.all("SELECT transaction_id FROM vehicle_costs WHERE transaction_id IS NOT NULL").map((r) => r.transaction_id));
+  }
+
+  listDeadlines(vehicleId = null) {
+    return vehicleId
+      ? this.all("SELECT * FROM vehicle_deadlines WHERE vehicle_id = ? ORDER BY id", [vehicleId])
+      : this.all("SELECT * FROM vehicle_deadlines ORDER BY id");
+  }
+
+  saveDeadline({ id = null, vehicle_id, name, due_date = "", due_km = null, repeat_months = 0, repeat_km = 0, amount = 0, planned_id = null }) {
+    name = String(name || "").trim();
+    if (!name) throw new UserError("Podaj nazwę terminu.");
+    if (!due_date && due_km === null) throw new UserError("Podaj datę albo przebieg, przy którym przypomnieć.");
+    if (![0, 1, 3, 6, 12, 24, 36].includes(repeat_months) || !(repeat_km >= 0) || !(amount >= 0)) throw new UserError("Niepoprawny cykl albo kwota.");
+    const values = [vehicle_id, name, due_date || "", due_km, repeat_months, repeat_km, amount, planned_id];
+    if (id) {
+      this.run(`UPDATE vehicle_deadlines SET vehicle_id = ?, name = ?, due_date = ?, due_km = ?, repeat_months = ?,
+        repeat_km = ?, amount = ?, planned_id = ? WHERE id = ?`, [...values, id]);
+      return id;
+    }
+    this.run(`INSERT INTO vehicle_deadlines(vehicle_id, name, due_date, due_km, repeat_months, repeat_km, amount, planned_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteDeadline(id) { this.run("DELETE FROM vehicle_deadlines WHERE id = ?", [id]); }
+
+  // ------------------------------------------------------------------ umowy
+  listContracts() { return this.all("SELECT * FROM contracts ORDER BY id"); }
+
+  saveContract({ id = null, name, kind = "internet", provider = "", start_date = "", end_date = "", notice_months = 1, renew_months = 0, amount = 0, document = "", note = "", planned_id = null }) {
+    name = String(name || "").trim();
+    if (!name) throw new UserError("Podaj nazwę umowy.");
+    if (!(amount >= 0)) throw new UserError("Kwota nie może być ujemna.");
+    if (!(Number.isInteger(notice_months) && notice_months >= 0 && notice_months <= 12) || ![0, 1, 12, 24, 36].includes(renew_months)) throw new UserError("Niepoprawny okres wypowiedzenia albo przedłużenia.");
+    if (start_date && end_date && end_date < start_date) throw new UserError("Koniec umowy nie może być przed początkiem.");
+    if (renew_months && !end_date) throw new UserError("Umowa przedłużana automatycznie potrzebuje daty końca.");
+    const values = [name, kind, String(provider || "").trim(), start_date || "", end_date || "", notice_months, renew_months, amount,
+      String(document || "").trim(), String(note || "").trim(), planned_id];
+    if (id) {
+      this.run(`UPDATE contracts SET name = ?, kind = ?, provider = ?, start_date = ?, end_date = ?, notice_months = ?, renew_months = ?,
+        amount = ?, document = ?, note = ?, planned_id = ? WHERE id = ?`, [...values, id]);
+      return id;
+    }
+    this.run(`INSERT INTO contracts(name, kind, provider, start_date, end_date, notice_months, renew_months, amount, document, note, planned_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteContract(id) { this.run("DELETE FROM contracts WHERE id = ?", [id]); }
 }
