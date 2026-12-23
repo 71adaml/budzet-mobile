@@ -46,3 +46,28 @@ assert.equal(monthAfter("2026-12", 3), "2027-03");
 assert.equal(monthlyNeeded({ target: 1000000, saved: 620000, deadline: "2027-06-30" }, "2026-12-22"), 63400);
 assert.equal(monthlyNeeded({ target: 100, saved: 100, deadline: "2027-01-01" }, "2026-01-01"), null);
 console.log("wealth ok");
+
+// Stan kont z doliczaniem przelewów własnych z wyciągu (1.12.0) – jak test_wealth.py
+{
+  const r2 = new Repository(SQL);
+  const items = [
+    ["2026-12-10", "Zaokrąglenie przekazane z rachunku", -40],
+    ["2026-12-21", "Zaokrąglenie przekazane z rachunku", -42],
+    ["2026-12-21", "Zaokrąglenie przekazane z rachunku", -58],
+    ["2026-12-22", "ZLECENIE STALE PRZELEW WLASNY NA RACHUNEK OSZCZEDNOSCIOWY", -50000],
+    ["2026-12-23", "PRZELEW WLASNY Z RACHUNKU OSZCZEDNOSCIOWEGO", 10000],
+    ["2026-12-23", "BIEDRONKA", -5000],
+  ];
+  r2.insertTransactions(items.map(([date, description, amount], i) => ({ line: i + 1, date, description, amount, hash: `t${i}` })),
+    r2.categorizer(), "test");
+  r2.saveAsset({ name: "Konto oszczędnościowe", kind: "savings", balance: 100000, updated: "2026-12-15", track: 1 });
+  r2.saveAsset({ name: "CashSaver", kind: "savings", balance: 0, updated: "2026-12-15", track: 1, keyword: "zaokrąglenie" });
+  r2.saveAsset({ name: "Lokata", kind: "savings", balance: 30000, updated: "2026-12-01" });
+  const by = Object.fromEntries(r2.listAssets().map((a) => [a.name, a]));
+  assert.equal(by["Konto oszczędnościowe"].tracked, 40000);
+  assert.equal(by["Konto oszczędnościowe"].current, 140000);
+  assert.equal(by["CashSaver"].current, 100);
+  assert.equal(by["Lokata"].current, 30000);
+  assert.equal(wealthSummary(Object.values(by), []).assets, 170100);
+  console.log("tracked savings OK");
+}

@@ -35,3 +35,15 @@ assert.equal(savingsRate(1000, 650), 35);
 assert.equal(linePoints([0, 10], 100, 20, 0), "0,20 100,0");
 assert.equal(linePoints([], 100, 20), "");
 console.log("dashboard ok");
+
+// Odłożone: zaokrąglenia i przelewy na oszczędności netto (1.12.0)
+const savedRows = [];
+const addS = (date, description, amount) => savedRows.push({ line: 1000 + savedRows.length, date, description, amount, hash: `s${savedRows.length}` });
+addS("2026-10-21", "Zaokrąglenie przekazane z rachunku", -42);
+addS("2026-10-21", "Zaokrąglenie przekazane z rachunku", -58);
+addS("2026-10-22", "PRZELEW WLASNY NA RACHUNEK OSZCZEDNOSCIOWY", -99900);
+addS("2026-10-28", "PRZELEW WLASNY Z RACHUNKU OSZCZEDNOSCIOWEGO", 20000);
+repo.insertTransactions(savedRows, repo.categorizer(), "test");
+assert.equal(repo.savedTotal("2026-10-01", "2026-10-31"), 80000);
+assert.equal(repo.totals("2026-10-01", "2026-10-31").expenses, 80000);
+console.log("dashboard saved OK");
