@@ -161,6 +161,20 @@ CREATE TABLE IF NOT EXISTS vehicle_deadlines (
     amount INTEGER NOT NULL DEFAULT 0,
     planned_id INTEGER
 );
+CREATE TABLE IF NOT EXISTS contracts (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'internet',
+    provider TEXT NOT NULL DEFAULT '',
+    start_date TEXT NOT NULL DEFAULT '',
+    end_date TEXT NOT NULL DEFAULT '',
+    notice_months INTEGER NOT NULL DEFAULT 1,
+    renew_months INTEGER NOT NULL DEFAULT 0,
+    amount INTEGER NOT NULL DEFAULT 0,
+    document TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    planned_id INTEGER
+);
 -- Pozycje do sum: transakcje niepodzielone oraz części transakcji podzielonych.
 CREATE VIEW IF NOT EXISTS entries AS
     SELECT t.id AS tx_id, t.date, t.amount, t.category_id
@@ -910,4 +924,28 @@ export class Repository {
   }
 
   deleteDeadline(id) { this.run("DELETE FROM vehicle_deadlines WHERE id = ?", [id]); }
+
+  // ------------------------------------------------------------------ umowy
+  listContracts() { return this.all("SELECT * FROM contracts ORDER BY id"); }
+
+  saveContract({ id = null, name, kind = "internet", provider = "", start_date = "", end_date = "", notice_months = 1, renew_months = 0, amount = 0, document = "", note = "", planned_id = null }) {
+    name = String(name || "").trim();
+    if (!name) throw new UserError("Podaj nazwę umowy.");
+    if (!(amount >= 0)) throw new UserError("Kwota nie może być ujemna.");
+    if (!(Number.isInteger(notice_months) && notice_months >= 0 && notice_months <= 12) || ![0, 1, 12, 24, 36].includes(renew_months)) throw new UserError("Niepoprawny okres wypowiedzenia albo przedłużenia.");
+    if (start_date && end_date && end_date < start_date) throw new UserError("Koniec umowy nie może być przed początkiem.");
+    if (renew_months && !end_date) throw new UserError("Umowa przedłużana automatycznie potrzebuje daty końca.");
+    const values = [name, kind, String(provider || "").trim(), start_date || "", end_date || "", notice_months, renew_months, amount,
+      String(document || "").trim(), String(note || "").trim(), planned_id];
+    if (id) {
+      this.run(`UPDATE contracts SET name = ?, kind = ?, provider = ?, start_date = ?, end_date = ?, notice_months = ?, renew_months = ?,
+        amount = ?, document = ?, note = ?, planned_id = ? WHERE id = ?`, [...values, id]);
+      return id;
+    }
+    this.run(`INSERT INTO contracts(name, kind, provider, start_date, end_date, notice_months, renew_months, amount, document, note, planned_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, values);
+    return this.value("SELECT last_insert_rowid()");
+  }
+
+  deleteContract(id) { this.run("DELETE FROM contracts WHERE id = ?", [id]); }
 }

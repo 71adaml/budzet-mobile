@@ -6,9 +6,10 @@ import { suggestKeyword } from "./categorizer.js";
 import * as store from "./store.js";
 import { monthRows, savingsRate, linePoints } from "./dashboard.js";
 import { plannerOccurrences, upcoming as plannerUpcoming, reminders as plannerReminders, status as occStatus,
-  summarize as plannerSummary, daysBetween, REPEAT_LABELS } from "./planner.js";
+  summarize as plannerSummary, daysBetween, addMonths, REPEAT_LABELS } from "./planner.js";
 import { forecast as cashflowForecast, DEFAULT_HORIZON, DEFAULT_THRESHOLD } from "./cashflow.js";
 import { METER_KINDS, mediaStats } from "./media.js";
+import { CONTRACT_KINDS, RENEW_LABELS, summarize as summarizeContracts, addToPlanner as addContractToPlanner } from "./contracts.js";
 import { VEHICLE_KINDS, COST_KINDS, DEADLINE_REPEATS, vehicleSummary, candidates, fromTransaction as vehicleFromTransaction,
   describe, markDone, addToPlanner } from "./vehicles.js";
 import { summarize as sharedSummary, balanceText, settleUp, fromTransaction, expenseBalance } from "./shared.js";
@@ -19,7 +20,7 @@ import {
   formatNumber,
 } from "./format.js";
 
-export const APP_VERSION = "1.10.0";
+export const APP_VERSION = "1.11.0";
 
 const state = {
   SQL: null,
@@ -123,8 +124,8 @@ function guarded(fn) {
 }
 
 // ---------------------------------------------------------------- render
-const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty", planner: "Kalendarz płatności", cashflow: "Cashflow", shared: "Wspólne wydatki", media: "Media", vehicles: "Pojazdy" };
-const MODULE_VIEWS = ["accounts", "planner", "cashflow", "shared", "media", "vehicles"]; // otwierane z Więcej → Moduły
+const TITLES = { summary: "Pulpit", transactions: "Transakcje", import: "Import", budgets: "Budżety", more: "Więcej", accounts: "Konta i kredyty", planner: "Kalendarz płatności", cashflow: "Cashflow", shared: "Wspólne wydatki", media: "Media", vehicles: "Pojazdy", contracts: "Umowy i dokumenty" };
+const MODULE_VIEWS = ["accounts", "planner", "cashflow", "shared", "media", "vehicles", "contracts"]; // otwierane z Więcej → Moduły
 
 function render() {
   const withMonth = ["summary", "transactions", "budgets", "planner", "shared"].includes(state.view);
@@ -136,7 +137,7 @@ function render() {
     b.classList.toggle("active", b.dataset.view === (MODULE_VIEWS.includes(state.view) ? "more" : state.view));
   });
   const view = { summary: renderSummary, transactions: renderTransactions, import: renderImport,
-    budgets: renderBudgets, more: renderMore, accounts: renderAccounts, planner: renderPlanner, cashflow: renderCashflow, shared: renderShared, media: renderMedia, vehicles: renderVehicles }[state.view];
+    budgets: renderBudgets, more: renderMore, accounts: renderAccounts, planner: renderPlanner, cashflow: renderCashflow, shared: renderShared, media: renderMedia, vehicles: renderVehicles, contracts: renderContracts }[state.view];
   $("#view").innerHTML = view();
   bindView();
   updateBadge();
@@ -146,7 +147,8 @@ function render() {
 function updateBadge() {
   if (!("setAppBadge" in navigator) || !state.repo) return;
   try {
-    const count = plannerReminders(state.repo, todayISO()).length + vehicleSummary(state.repo, todayISO()).alerts.length;
+    const count = plannerReminders(state.repo, todayISO()).length + vehicleSummary(state.repo, todayISO()).alerts.length
+      + summarizeContracts(state.repo.listContracts(), todayISO()).alerts.length;
     (count ? navigator.setAppBadge(count) : navigator.clearAppBadge()).catch(() => {});
   } catch (exc) {
     console.warn(exc);
@@ -940,6 +942,97 @@ const deadlineAction = guarded(async (action, id) => {
   render();
 });
 
+// ------------------------------------------------------------------ umowy
+function renderContracts() {
+  const today = todayISO();
+  const sum = summarizeContracts(state.repo.listContracts(), today);
+  if (!sum.statuses.length) {
+    return `<div class="card empty"><p>Dodaj umowy na internet, telefon, prąd, ubezpieczenia i gwarancje sprzętu.
+      Aplikacja przypomni, do kiedy wypowiedzieć umowę, żeby nie przedłużyła się sama.</p>
+      <button class="btn primary" data-action="edit-contract">+ Umowa</button></div>`;
+  }
+  const banner = sum.alerts.length ? `<div class="banner static bad-banner">${sum.alerts.map((s) => s.state === "notice"
+    ? `⚠ <b>${h(s.contract.name)}</b>: wypowiedz do <b>${displayDate(s.notice)}</b> (za ${daysBetween(today, s.notice)} dni)`
+    : `⚠ <b>${h(s.contract.name)}</b>: ${s.contract.kind === "warranty" ? "gwarancja" : "umowa"} kończy się ${displayDate(s.end)}`).join("<br>")}</div>` : "";
+  const rows = sum.statuses.map((s) => {
+    const c = s.contract;
+    const cls = s.needsAttention ? "warn-text" : s.state === "expired" || s.state === "late" ? "muted" : "pos";
+    return `<button class="tx" data-action="edit-contract" data-id="${c.id}"><div class="tx-main">
+      <div class="desc ${s.state === "expired" ? "muted" : ""}">${h(c.name)}${c.document ? " 📎" : ""}</div>
+      <div class="meta"><span class="chip">${CONTRACT_KINDS[c.kind] || "Inne"}</span>${c.provider ? `<span class="note-ico">${h(c.provider)}</span>` : ""}
+        <span class="note-ico">${s.end ? `do ${displayDate(s.end)}` : "bezterminowo"}</span>${s.notice && s.active && s.state !== "late" ? `<span class="note-ico">wyp. do ${displayDate(s.notice)}</span>` : ""}</div></div>
+      <div class="right">${c.amount ? `<b>${formatPln(c.amount)}</b>` : ""}<small class="${cls}">${s.label}</small></div></button>`;
+  }).join("");
+  const n = sum.nextNotice;
+  return `
+    ${banner}
+    <div class="stats two">
+      <div class="stat"><small>Aktywne umowy</small><b>${sum.active.length}</b><small>wszystkich: ${sum.statuses.length}</small></div>
+      <div class="stat"><small>Koszt miesięczny</small><b class="pos">${formatPln(sum.monthly)}</b><small>${formatPln(sum.monthly * 12)} rocznie</small></div>
+      <div class="stat"><small>Najbliższe wypowiedzenie</small><b class="${n && daysBetween(today, n.notice) <= 30 ? "warn-text" : ""}">${n ? displayDate(n.notice) : "—"}</b><small>${n ? h(n.contract.name) : "brak"}</small></div>
+      <div class="stat"><small>Alerty</small><b class="${sum.alerts.length ? "warn-text" : "pos"}">${sum.alerts.length}</b><small>w ciągu 30 dni</small></div>
+    </div>
+    <h2>Umowy</h2>
+    <div class="card list">${rows}</div>
+    <button class="btn primary" data-action="edit-contract">+ Umowa</button>
+    <p class="sub center">„Wypowiedzenie do” = koniec umowy minus okres wypowiedzenia. Plik umowy otworzysz w programie na komputerze.</p>`;
+}
+
+function openContract(id) {
+  const today = todayISO();
+  const c = (id && state.repo.listContracts().find((x) => x.id === id))
+    || { name: "", kind: "internet", provider: "", start_date: "", end_date: addMonths(today, 12), notice_months: 1, renew_months: 0, amount: 0, document: "", note: "", planned_id: null };
+  const kinds = Object.entries(CONTRACT_KINDS).map(([k, label]) => `<option value="${k}" ${k === c.kind ? "selected" : ""}>${label}</option>`).join("");
+  const renew = Object.entries(RENEW_LABELS).map(([k, label]) => `<option value="${k}" ${Number(k) === c.renew_months ? "selected" : ""}>${label}</option>`).join("");
+  openSheet(id ? "Umowa" : "Nowa umowa", `
+    <label class="field">Nazwa<input id="f-name" value="${h(c.name)}" placeholder="np. Internet + TV, Gwarancja – pralka"></label>
+    <label class="field">Rodzaj<select id="f-kind">${kinds}</select></label>
+    <label class="field">Firma<input id="f-provider" value="${h(c.provider)}"></label>
+    <label class="field">Początek (opcjonalnie)<input id="f-start" type="date" value="${h(c.start_date)}"></label>
+    <label class="field">Koniec / gwarancja do (puste = bezterminowo)<input id="f-end" type="date" value="${h(c.end_date)}"></label>
+    <label class="field">Okres wypowiedzenia (miesiące)<input id="f-notice" type="number" inputmode="numeric" min="0" max="12" value="${c.notice_months}"></label>
+    <label class="field">Przedłuża się sama<select id="f-renew">${renew}</select></label>
+    ${amountField("f-amount", "Koszt miesięczny (zł)", c.amount)}
+    <label class="field">Notatka<input id="f-note" value="${h(c.note)}"></label>
+    ${c.document ? `<p class="sub">Plik umowy: ${h(c.document)}</p>` : ""}
+    <input type="hidden" id="f-doc" value="${h(c.document)}"><input type="hidden" id="f-planned" value="${c.planned_id ?? ""}">
+    ${id && c.amount && !c.planned_id ? `<button class="btn" data-action="contract-planner" data-id="${id}">Do kalendarza płatności</button>` : ""}
+    ${sheetButtons("contract", id)}`);
+}
+
+const contractFromForm = (id) => {
+  const notice = Number($("#f-notice").value || 0);
+  if (!Number.isInteger(notice)) throw new UserError("Okres wypowiedzenia podaj w pełnych miesiącach.");
+  return { id, name: $("#f-name").value, kind: $("#f-kind").value, provider: $("#f-provider").value, start_date: $("#f-start").value,
+    end_date: $("#f-end").value, notice_months: notice, renew_months: Number($("#f-renew").value), amount: readAmount("f-amount", "koszt"),
+    document: $("#f-doc").value, note: $("#f-note").value, planned_id: $("#f-planned").value ? Number($("#f-planned").value) : null };
+};
+
+const saveContract = guarded(async (id) => {
+  state.repo.saveContract(contractFromForm(id));
+  await persist();
+  closeSheet();
+  render();
+  toast("Zapisano.", "good");
+});
+
+const deleteContract = guarded(async (id) => {
+  if (!confirm("Usunąć tę umowę?")) return;
+  state.repo.deleteContract(id);
+  await persist();
+  closeSheet();
+  render();
+});
+
+const contractToPlanner = guarded(async (id) => {
+  state.repo.saveContract(contractFromForm(id));
+  addContractToPlanner(state.repo, state.repo.listContracts().find((x) => x.id === id), todayISO());
+  await persist();
+  closeSheet();
+  render();
+  toast("Dodano do Kalendarza płatności.", "good");
+});
+
 // ------------------------------------------------------- konta i kredyty
 const MONTHS_LOCATIVE = ["styczniu", "lutym", "marcu", "kwietniu", "maju", "czerwcu", "lipcu",
   "sierpniu", "wrześniu", "październiku", "listopadzie", "grudniu"];
@@ -1412,6 +1505,8 @@ function renderMore() {
         <div class="sub">Odczyty liczników prądu, gazu i wody, zużycie i koszt</div></button>
       <button class="cat-row" data-action="go" data-view="vehicles"><div class="cat-line"><span><b>Pojazdy</b></span><span class="cat-link">›</span></div>
         <div class="sub">Tankowania, serwis, spalanie, terminy OC i przeglądu</div></button>
+      <button class="cat-row" data-action="go" data-view="contracts"><div class="cat-line"><span><b>Umowy i dokumenty</b></span><span class="cat-link">›</span></div>
+        <div class="sub">Koniec umowy, termin wypowiedzenia, gwarancje</div></button>
     </div>
     <h2>Synchronizacja z komputerem</h2>
     <div class="card">
@@ -1697,6 +1792,10 @@ function onClick(event) {
     case "del-goal": deleteWealth("goal", id); break;
     case "install": install(); break;
     case "edit-shared": openShared(id || null); break;
+    case "edit-contract": openContract(id || null); break;
+    case "save-contract": saveContract(id || null); break;
+    case "del-contract": deleteContract(id); break;
+    case "contract-planner": contractToPlanner(id); break;
     case "pick-vehicle": state.vehicleId = id || null; render(); break;
     case "edit-vehicle": openVehicle(id || null); break;
     case "add-vcost": openVehicleCost(null, el.dataset.kind); break;
