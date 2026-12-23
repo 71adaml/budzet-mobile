@@ -90,7 +90,7 @@ export function assumptions(repo, today, startBalance = null) {
   const fixedTotal = plannerOccurrences(repo, first, last).reduce((s, o) => s + o.amount, 0);
   const incomeDays = used.flatMap((m) => repo.incomeDays(monthStart(m), monthEnd(m)));
   return {
-    startBalance: startBalance ?? accounts.reduce((s, x) => s + x.balance, 0),
+    startBalance: startBalance ?? accounts.reduce((s, x) => s + (x.current ?? x.balance), 0),
     accounts: accounts.length, avgIncome, avgExpenses, avgFixed: Math.round(fixedTotal / 12),
     payday: typicalPayday(incomeDays), history: months, variable: Math.round(variable / n),
   };

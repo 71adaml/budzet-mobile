@@ -20,7 +20,7 @@ import {
   formatNumber,
 } from "./format.js";
 
-export const APP_VERSION = "1.11.0";
+export const APP_VERSION = "1.12.0";
 
 const state = {
   SQL: null,
@@ -221,6 +221,8 @@ function renderSummary() {
     </button>`).join("");
 
   const rate = savingsRate(income, expenses);
+  const saved = repo.savedTotal(start, end);
+  const savedShare = income > 0 && saved > 0 ? Math.round((saved / income) * 100) : null;
   const spark = linePoints(history.map((r) => r.cumulative), 300, 56);
   const sources = repo.incomeByCategory(start, end).filter((s) => s.total > 0);
   const sourceTop = Math.max(1, ...sources.map((s) => s.total));
@@ -250,6 +252,10 @@ function renderSummary() {
     <div class="stats two">
       <div class="stat"><small>Przychody</small><b class="pos">${formatPln(income)}</b></div>
       <div class="stat"><small>Wydatki</small><b class="neg">${formatPln(expenses)}</b></div>
+      <div class="stat wide"><small>Odłożone na oszczędności</small>
+        <b class="${saved > 0 ? "pos" : saved < 0 ? "neg" : ""}">${formatPln(saved, saved < 0)}</b>
+        <small>${saved < 0 ? "więcej wypłacono z oszczędności, niż odłożono"
+          : savedShare !== null ? `${savedShare}% przychodów · zaokrąglenia i przelewy własne` : "zaokrąglenia i przelewy własne"}</small></div>
       <div class="stat"><small>Stopa oszczędności</small><b>${rate === null ? "—" : `${rate}%`}</b></div>
       <div class="stat"><small>${projected !== null ? "Prognoza wydatków" : "Operacje"}</small><b>${projected !== null ? formatPln(projected) : history[history.length - 1].operations}</b></div>
     </div>
@@ -1061,8 +1067,8 @@ function renderAccounts() {
   const assetRows = assets.map((a) => `
     <button class="tx" data-action="edit-asset" data-id="${a.id}">
       <div class="tx-main"><div class="desc">${h(a.name)}</div>
-        <div class="meta"><span class="chip">${h(ASSET_KINDS[a.kind] || a.kind)}</span>${a.updated ? `<span class="note-ico">${displayDate(a.updated)}</span>` : ""}</div></div>
-      <b>${formatPln(a.balance)}</b></button>`).join("");
+        <div class="meta"><span class="chip">${h(ASSET_KINDS[a.kind] || a.kind)}</span>${a.updated ? `<span class="note-ico">${displayDate(a.updated)}</span>` : ""}${a.track ? `<span class="chip">z wyciągu ${formatPln(a.tracked, true)}</span>` : ""}</div></div>
+      <b>${formatPln(a.current)}</b></button>`).join("");
   const loanRows = loans.map((l) => `
     <button class="tx" data-action="edit-loan" data-id="${l.id}">
       <div class="tx-main"><div class="desc">${h(l.name)}</div>
@@ -1158,6 +1164,11 @@ function openAsset(id) {
     <label class="field">Rodzaj<select id="f-kind">${Object.entries(ASSET_KINDS).map(([k, v]) =>
       `<option value="${k}" ${k === a.kind ? "selected" : ""}>${v}</option>`).join("")}</select></label>
     ${amountField("f-balance", "Stan / wartość (zł)", a.balance)}
+    <label class="field">Stan na dzień<input id="f-date" type="date" value="${h(a.updated || todayISO())}"
+      data-balance="${a.balance}" data-updated="${h(a.updated || todayISO())}"></label>
+    <label class="check"><input type="checkbox" id="f-track" ${a.track ? "checked" : ""}> Doliczaj przelewy własne z wyciągu konta głównego</label>
+    <label class="field">Tylko opisy ze słowami (opcjonalnie)<input id="f-keyword" value="${h(a.keyword || "")}" placeholder="np. zaokrąglenie"></label>
+    <p class="sub">Z doliczaniem stan wpisujesz raz: zaokrąglenia i przelewy na to konto (kategoria „Oszczędności i przelewy własne”) z późniejszych dni dodadzą się same, wypłaty odejmą. Puste słowa = przelewy własne nieprzypisane innym kontom. Odsetki poprawisz, wpisując co jakiś czas aktualny stan.</p>
     ${sheetButtons("asset", id)}`);
 }
 
@@ -1187,7 +1198,13 @@ const saveWealth = guarded(async (kind, id) => {
   const repo = state.repo;
   const name = $("#f-name").value;
   if (kind === "asset") {
-    repo.saveAsset({ id, name, kind: $("#f-kind").value, balance: readAmount("f-balance", "stan"), updated: todayISO() });
+    const balance = readAmount("f-balance", "stan");
+    const dateInput = $("#f-date");
+    let updated = dateInput.value || todayISO();
+    // Nowy stan zwykle przepisujesz z aplikacji banku – wtedy jest na dziś.
+    if (balance !== Number(dateInput.dataset.balance) && updated === dateInput.dataset.updated) updated = todayISO();
+    repo.saveAsset({ id, name, kind: $("#f-kind").value, balance, updated,
+      track: $("#f-track").checked, keyword: $("#f-keyword").value });
   } else if (kind === "loan") {
     const rate = parseUserAmount($("#f-rate").value);
     if (rate === null) throw new UserError("Niepoprawne oprocentowanie.");

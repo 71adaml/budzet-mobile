@@ -7,7 +7,7 @@ export const MAX_MONTHS = 600;
 
 export function wealthSummary(assets, loans) {
   const sum = (list, key) => list.reduce((acc, x) => acc + x[key], 0);
-  const totalAssets = sum(assets, "balance");
+  const totalAssets = assets.reduce((acc, a) => acc + (a.current ?? a.balance), 0);
   const debts = sum(loans, "balance");
   return { assets: totalAssets, debts, netWorth: totalAssets - debts,
     monthlyPayments: sum(loans.filter((l) => l.balance > 0), "payment") };

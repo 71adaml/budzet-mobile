@@ -1,7 +1,7 @@
 // Baza SQLite w przeglądarce (sql.js) – ten sam format pliku co program na Windows
 // (logic/database.py, wersja schematu 4). Kwoty w groszach.
 
-import { Categorizer, normalize } from "./categorizer.js";
+import { Categorizer, matchText, normalize } from "./categorizer.js";
 
 export const SCHEMA_VERSION = 4;
 export const UNCATEGORIZED = -1;
@@ -63,7 +63,9 @@ CREATE TABLE IF NOT EXISTS assets (
     name TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'account',
     balance INTEGER NOT NULL DEFAULT 0,
-    updated TEXT NOT NULL DEFAULT ''
+    updated TEXT NOT NULL DEFAULT '',
+    track INTEGER NOT NULL DEFAULT 0,
+    keyword TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS loans (
     id INTEGER PRIMARY KEY,
@@ -330,6 +332,10 @@ export class Repository {
   schemaVersion() { return this.value("PRAGMA user_version"); }
 
   migrate() {
+    // Kolumny dodane bez zmiany numeru schematu (1.12.0 / komputer 1.14.0).
+    const assetColumns = this.all("PRAGMA table_info(assets)").map((r) => r.name);
+    if (!assetColumns.includes("track")) this.run("ALTER TABLE assets ADD COLUMN track INTEGER NOT NULL DEFAULT 0");
+    if (!assetColumns.includes("keyword")) this.run("ALTER TABLE assets ADD COLUMN keyword TEXT NOT NULL DEFAULT ''");
     if (this.schemaVersion() >= SCHEMA_VERSION) return;
     const columns = this.all("PRAGMA table_info(categories)").map((r) => r.name);
     const txColumns = this.all("PRAGMA table_info(transactions)").map((r) => r.name);
@@ -514,6 +520,16 @@ export class Repository {
     return { income: row.income, expenses: row.expenses };
   }
 
+  /** Ile netto wyszło na oszczędności i konta własne (grosze, dodatnie = odłożone).
+   *  Kategorie typu „przelew własny”; wypłata z oszczędności zmniejsza wynik. */
+  savedTotal(start, end) {
+    const row = this.one(
+      `SELECT COALESCE(-SUM(t.amount), 0) AS saved
+       FROM entries t JOIN categories c ON c.id = t.category_id
+       WHERE ${IN_SPAN} AND COALESCE(c.is_transfer, 0) = 1`, [start, end]);
+    return row.saved;
+  }
+
   spendingByCategory(start, end) {
     return this.all(
       `SELECT t.category_id, COALESCE(c.name, 'Bez kategorii') AS name, -SUM(t.amount) AS spent
@@ -623,20 +639,48 @@ export class Repository {
 
   // ------------------------------------------------- konta, kredyty, cele
   // Kwoty w groszach, oprocentowanie w punktach bazowych (7,1% = 710), daty ISO albo "".
+  /** Konta z polami: balance (wpisany na dzień updated), tracked (przelewy własne z wyciągu
+   *  po tym dniu, gdy track = 1) i current = balance + tracked. Konto bez słów dostaje przelewy
+   *  nieprzypisane kontom ze słowami (np. CashSaver: „zaokrąglenie”). Jak logic/database.py. */
   listAssets() {
-    return this.all("SELECT * FROM assets ORDER BY balance DESC, name COLLATE NOCASE");
+    const assets = this.all("SELECT * FROM assets").map((a) => ({ ...a, keyword: a.keyword || "", tracked: 0 }));
+    const claimed = assets.filter((a) => a.track && a.keyword.trim()).map((a) => a.keyword);
+    for (const a of assets) {
+      if (a.track) a.tracked = this.trackedTransfers(a.updated, a.keyword, a.keyword.trim() ? [] : claimed);
+      a.current = a.balance + a.tracked;
+    }
+    return assets.sort((x, y) => y.current - x.current || x.name.localeCompare(y.name, "pl"));
   }
 
-  saveAsset({ id = null, name, kind = "account", balance = 0, updated }) {
+  /** Suma przelewów własnych po dniu `after` (grosze, dodatnie = wpłynęło na konto).
+   *  keyword: warianty po przecinku, w wariancie wszystkie słowa; exclude: słowa innych kont. */
+  trackedTransfers(after, keyword = "", exclude = []) {
+    const parse = (text) => String(text).split(",").map((p) => matchText(p).split(" ").filter(Boolean)).filter((w) => w.length);
+    const hits = (variants, text) => variants.some((words) => words.every((w) => text.includes(w)));
+    const variants = parse(keyword);
+    const excluded = exclude.flatMap(parse);
+    const rows = this.all(
+      `SELECT tr.description, e.amount FROM entries e JOIN transactions tr ON tr.id = e.tx_id
+       JOIN categories c ON c.id = e.category_id
+       WHERE COALESCE(c.is_transfer, 0) = 1 AND e.date > ?`, [after || "0000-00-00"]);
+    let total = 0;
+    for (const r of rows) {
+      const text = matchText(r.description);
+      if ((!variants.length || hits(variants, text)) && !hits(excluded, text)) total -= r.amount;
+    }
+    return total;
+  }
+
+  saveAsset({ id = null, name, kind = "account", balance = 0, updated, track = 0, keyword = "" }) {
     name = String(name || "").trim();
     if (!name) throw new UserError("Podaj nazwę konta lub składnika majątku.");
     if (!(kind in ASSET_KINDS)) throw new UserError(`Nieznany rodzaj: ${kind}`);
-    const values = [name, kind, balance, updated];
+    const values = [name, kind, balance, updated, track ? 1 : 0, String(keyword || "").trim()];
     if (id) {
-      this.run("UPDATE assets SET name = ?, kind = ?, balance = ?, updated = ? WHERE id = ?", [...values, id]);
+      this.run("UPDATE assets SET name = ?, kind = ?, balance = ?, updated = ?, track = ?, keyword = ? WHERE id = ?", [...values, id]);
       return id;
     }
-    this.run("INSERT INTO assets(name, kind, balance, updated) VALUES (?, ?, ?, ?)", values);
+    this.run("INSERT INTO assets(name, kind, balance, updated, track, keyword) VALUES (?, ?, ?, ?, ?, ?)", values);
     return this.value("SELECT last_insert_rowid()");
   }
 
